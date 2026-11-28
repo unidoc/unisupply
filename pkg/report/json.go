@@ -195,9 +195,17 @@ type JSONVuln struct {
 	// with it. A file is relative to its own module's root, so read it together
 	// with the frame's module and version. Set only when Reachability is "called".
 	CallTrace []scanner.CallFrame `json:"call_trace,omitempty"`
-	// CalledSymbols lists every vulnerable symbol found called for this
-	// advisory (sorted, capped). Set only when Reachability is "called".
+	// ImportPath is the shortest chain of imports from one of the project's
+	// packages (first entry) to the vulnerable package (last entry). Set only
+	// when Reachability is "imported", for the scan's platform.
+	ImportPath []string `json:"import_path,omitempty"`
+	// CalledSymbols lists the vulnerable symbols found called for this
+	// advisory (sorted, at most 20). Set only when Reachability is "called".
 	CalledSymbols []string `json:"called_symbols,omitempty"`
+	// CalledSymbolsTotal is the number of distinct called symbols before the cut,
+	// set with CalledSymbols; the list is partial when it is larger. Omitted
+	// when 0.
+	CalledSymbolsTotal int `json:"called_symbols_total,omitempty"`
 	// SeveritySource is "osv", "nvd", "ghsa", "none" (a lookup failed), or
 	// "unscored" (every source consulted answered; none has published a severity).
 	// Empty when enrichment was not attempted (severity was known from govulncheck).
@@ -419,7 +427,9 @@ func toJSONVuln(v *scanner.Vulnerability) JSONVuln {
 		CallPathChecked:     v.CallPathChecked,
 		CallPath:            v.CallPath,
 		CallTrace:           v.CallTrace,
+		ImportPath:          v.ImportPath,
 		CalledSymbols:       v.CalledSymbols,
+		CalledSymbolsTotal:  v.CalledSymbolsTotal,
 		SeveritySource:      v.SeveritySource,
 		SeverityAlias:       v.SeverityAlias,
 		FixRequiresGo:       v.FixRequiresGo,

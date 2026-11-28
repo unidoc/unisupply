@@ -35,6 +35,31 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   given for any letter with a deciding row. The text and PDF reports show it next to "Decided by". In Go: `grade.NextStep`
   and `grade.Result.NextStep` (#181).
 
+#### A cut `called_symbols` list says so
+
+- **`called_symbols_total`** (int, on a called finding next to `called_symbols`) is the number of distinct called symbols
+  before the list was cut to its first 20. The list is partial when the total is larger. The text and PDF reports then
+  print "Vulnerable symbols called (20 of N):". A stored analysis made before this field has no total and reads as
+  complete. In Go: `scanner.Vulnerability.CalledSymbolsTotal` (#144).
+
+#### An imported finding names the import chain
+
+- **`import_path`** (list of package import paths, on an `imported` finding) is the shortest chain of imports from one of the
+  project's own packages (the first entry) to the vulnerable package (the last), for example `example.com/app/cmd/app`,
+  `github.com/some/dep`, `golang.org/x/net/html`. It is in `dependencies[].vulnerabilities[]`, `stdlib_vulnerabilities[]` and
+  the stored analysis (`--analysis-out`). It comes from the production package graph (no test files) of `scan.platform`, the
+  union of the `CGO_ENABLED=0` and `=1` listings, taken from the `go list -deps` runs that already classify build membership.
+  Equally short chains are ordered by package path, so the same tree gives the same chain, and when an advisory names several
+  packages the chain leads to the nearest. It is absent with `--direct-only`, when the package listing is unavailable (for
+  example `--offline` with a cold module cache), when the scan's platform is not one of the six listed targets (darwin, linux
+  or windows on amd64 or arm64; for example `GOOS=freebsd`), and on a `called` or `required` finding. Like `reachability` it is
+  static analysis: imports behind custom build tags and plugins are not seen. It does not change the grade, scoring or policy.
+- **The text and PDF reports** print `Imported via:` where a called finding prints `Reached via:`. A chain of more than 8
+  entries is cut to its first entry, `...` and its last six; the JSON keeps the whole chain. The PDF joins the entries with
+  ` > `.
+- **A stored analysis made by v0.9.0** has no `import_path` and grades the same. In Go: `scanner.Vulnerability.ImportPath`
+  (#155).
+
 ### Improvements
 
 #### Grading v2.1 (rules version 3)
@@ -56,8 +81,32 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   need a newer Go" now counts only counted findings. Letters now change on day 14 and day 60 after a fix with no advisory
   change: a service that grades a stored analysis again must do it on a date, not only when an advisory changes (#181).
 
+#### The standard library section and an inherited GOVERSION
+
+- **A `GOVERSION` inherited from the environment that differs from the project's Go now gives a scan warning** naming both
+  versions. The value is kept, as before (the go command ignores `GOVERSION` in its environment, so it is usually a
+  leftover in the shell), and the standard library is matched against it. govulncheck receiving the project's Go as its
+  `GOVERSION` is now pinned by a test (#144).
+- **The standard library section of the text and PDF reports names the Go release the advisories were matched against**
+  and says whether they are graded (`--grade-stdlib`, as the row `stdlib`) or only listed. A text entry shows its severity
+  and reachability like a dependency line, `GO-2026-4002 (MEDIUM) [imported] ...`, plus `[KEV]` when the advisory is on the
+  CISA KEV list. The release is the scan's `go_version`; `report.TextOptions` and `report.PDFOptions` gain
+  `StdlibGoVersion` (#144).
+
+#### Dependencies
+
+- **The workflow parser uses `go.yaml.in/yaml/v3` `v3.0.5` instead of `gopkg.in/yaml.v3` `v3.0.1`**, whose repository is
+  archived. `go.yaml.in/yaml/v3` is its maintained continuation with the same API, and it was already in the binary
+  through UniPDF. `gopkg.in/yaml.v3` is no longer compiled in: it stays in the module graph through logrus and unichart,
+  so unisupply's own grade moves from B (archived dependency, 20) to A (archived, not compiled in, 10). Its NOTICE text is
+  removed from `NOTICE` (#192).
+
 ### Bug Fixes
 
+- **An empty `GOVERSION=` in the environment no longer sends the standard library scan to the wrong Go.** govulncheck takes
+  the last `GOVERSION` entry and, when it is empty, runs `go env` in the directory unisupply was started from; unisupply
+  counted the empty entry as set and did not add the project's Go, so the standard-library findings could belong to a
+  different Go than the project's. An empty `GOVERSION=` now counts as unset (#144).
 - **A cancelled vulnerability scan no longer takes the host process down.** When the context ended while govulncheck built
   its call graph, golang.org/x/vuln dereferenced nil in a goroutine of its own, which nothing in the scanning process can
   recover, and the process died. govulncheck now runs in a child process of the same executable, so the scan returns a
@@ -109,6 +158,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   showed. The JSON and text self-scans now pass `--scan-ci`. The grade, the exit code and the conditions that file the
   weekly issue are unchanged. A `|` in a finding's file or message (the `curl | bash` finding has one) is escaped, so it no
   longer splits the table row (#150).
+- **A workflow file whose merge key holds a sequence key no longer fails the whole scan.** With `--scan-workflows` or
+  `--scan-ci`, a workflow such as `on: {1: x, <<: {? [a] : b}}` made `gopkg.in/yaml.v3` `v3.0.1` panic with "hash of
+  unhashable type", and the scan failed as `internal_panic` with no results, vulnerability findings included.
+  `go.yaml.in/yaml/v3` `v3.0.5` returns this as a parse error, so the file is skipped with a warning and the other
+  workflows are still audited (#192).
 
 ### Security Patches
 
@@ -118,6 +172,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   or newer, and so does a module that requires the next unisupply release (`go get`, or a library caller of
   `pkg/runner`), since `go.mod` says `go 1.26.11`. CI tests against Go 1.26.11 and 1.27.4 (1.27.4 is the first 1.27
   release with the fix).
+- Upgraded `golang.org/x/crypto` `v0.58.0` → `v0.59.0`, clearing GO-2026-5932 (the unmaintained `x/crypto/openpgp`
+  packages), noted in v0.6.0 as having no upstream fix. unisupply does not import openpgp (it uses `x/crypto/ocsp`
+  through UniPDF), so the finding was in the module graph only and did not affect the grade. It also moves
+  `golang.org/x/sync` to `v0.25.0` and `golang.org/x/text` to `v0.44.0` (#192).
 
 ## [0.9.0] - 2026-10-29
 
