@@ -123,7 +123,7 @@ func ScanVulnsWithOptions(ctx context.Context, projectDir string, opts VulnScanO
 		parseOpts = gvcParseOptions{scannerGOROOT: scannerEnv.root, projectGOROOT: projectEnv.root}
 	}
 	if opts.Info != nil {
-		*opts.Info = ScanInfo{Platform: scanPlatform(), GovulncheckVersion: govulncheckVersion(readBuildInfo)}
+		*opts.Info = ScanInfo{Platform: scanPlatform(projectEnv, projectErr == nil), GovulncheckVersion: govulncheckVersion(readBuildInfo)}
 		parseOpts.info = opts.Info
 	}
 

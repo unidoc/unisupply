@@ -3,6 +3,7 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -195,6 +196,31 @@ func TestResolveGoEnv_CgoEnabled(t *testing.T) {
 		if env.cgo != want {
 			t.Errorf("CGO_ENABLED=%s: cgoEnabled = %q", want, env.cgo)
 		}
+	}
+}
+
+// GOOS and GOARCH come from go env, so a `go env -w` setting (the GOENV file) counts when the environment sets neither.
+func TestResolveGoEnv_Platform(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOOS", "")
+	t.Setenv("GOARCH", "")
+	goenv := filepath.Join(t.TempDir(), "goenv")
+	if err := os.WriteFile(goenv, []byte("GOOS=plan9\nGOARCH=amd64\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOENV", goenv)
+	env, err := resolveGoEnv(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("resolveGoEnv: %v", err)
+	}
+	if env.goos != "plan9" || env.goarch != "amd64" {
+		t.Errorf("goos/goarch = %q/%q, want plan9/amd64 from the GOENV file", env.goos, env.goarch)
+	}
+	if got := scanPlatform(env, true); got != "plan9/amd64" {
+		t.Errorf("scanPlatform = %q, want plan9/amd64", got)
 	}
 }
 

@@ -2,23 +2,25 @@ package resolver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"runtime"
 	"slices"
-	"strings"
 
+	"github.com/unidoc/unisupply/pkg/netlog"
 	"github.com/unidoc/unisupply/pkg/offline"
 )
 
 // PackageGraph is the production import graph of the main module's packages on one target, from go list.
 //
-// It is the graph govulncheck analyses: no test files, one GOOS/GOARCH, and one CGO_ENABLED setting, the one the go
-// command resolves in the project (go env CGO_ENABLED), which govulncheck inherits. When that listing failed, listed
-// nothing, or the setting could not be read, it is the union of the CGO_ENABLED=0 and CGO_ENABLED=1 listings instead,
-// and may then contain a chain through a file the scan did not compile. Nothing in it is stored with the analysis.
+// It is the graph govulncheck analyses: no test files, the GOOS/GOARCH and the CGO_ENABLED setting the go command
+// resolves in the project (go env), which govulncheck inherits. When that CGO_ENABLED listing failed or listed no
+// package of the main module, or the setting could not be read, it is the union of the CGO_ENABLED=0 and
+// CGO_ENABLED=1 listings instead, may then contain a chain through a file the scan did not compile, and Graph.Notes
+// says so. Nothing in it is stored with the analysis.
 type PackageGraph struct {
 	Platform   string              // "goos/goarch"
 	CgoEnabled string              // "0" or "1": the CGO_ENABLED listing the graph comes from; "" when the two listings were merged
@@ -74,10 +76,11 @@ func (g *PackageGraph) ShortestImportPath(targets []string) []string {
 	return nil
 }
 
-// scanTarget is the "goos/goarch" govulncheck scans: GOOS and GOARCH from the environment, otherwise the running
-// binary's. It repeats scanner.scanPlatform (pkg/scanner/scaninfo.go), which resolver cannot import. The runner
-// compares Graph.Packages.Platform with ScanInfo.Platform before it uses the graph, so a drift between the two rules
-// leaves a finding without a chain instead of giving it a wrong one.
+// scanTarget is the "goos/goarch" of the fallback rule, used when go env cannot be read: GOOS and GOARCH from the
+// environment, otherwise the running binary's. It repeats the fallback of scanner.scanPlatform
+// (pkg/scanner/scaninfo.go), which resolver cannot import. The runner compares Graph.Packages.Platform with
+// ScanInfo.Platform before it uses the graph, so a drift between the two rules leaves a finding without a chain instead
+// of giving it a wrong one.
 func scanTarget() string {
 	goos, goarch := os.Getenv("GOOS"), os.Getenv("GOARCH")
 	if goos == "" {
@@ -89,31 +92,67 @@ func scanTarget() string {
 	return goos + "/" + goarch
 }
 
-// goEnvCgo reads the CGO_ENABLED setting the go command resolves in dir. It is a variable so that a test can make it fail.
-var goEnvCgo = readGoEnvCgo
+// goTarget is what the go command resolves in the project directory for a build: the platform and the cgo setting
+// govulncheck scans with.
+type goTarget struct {
+	platform string // "goos/goarch"
+	cgo      string // CGO_ENABLED as go env prints it: "0" or "1", anything else is unusable
+}
 
-// readGoEnvCgo returns "0" or "1": what `go env CGO_ENABLED` prints in dir, so the default the go command applies (off
-// without a C compiler) counts. It runs in the environment of the listings without their per-run GOOS, GOARCH and
-// CGO_ENABLED, which is the environment govulncheck inherits. Like the other `go env` calls it is not logged: it reads
-// local configuration and makes no network request.
-func readGoEnvCgo(ctx context.Context, dir string) (string, error) {
+// goEnvTarget reads the goTarget of dir. It is a variable so that a test can make it fail.
+var goEnvTarget = readGoEnvTarget
+
+// readGoEnvTarget returns GOOS, GOARCH and CGO_ENABLED as `go env` prints them in dir, so a `go env -w` setting, the
+// toolchain's own platform and the cgo default the go command applies (off without a C compiler or in a cross build)
+// count. It runs in the environment of the listings without their per-run GOOS, GOARCH and CGO_ENABLED, which is the
+// environment govulncheck inherits. It runs before the listings, so it can be the go command that downloads the
+// toolchain go.mod names (GOTOOLCHAIN), and is logged like them. It fails when go env fails or prints no GOOS or
+// GOARCH; the cgo value is returned as printed.
+func readGoEnvTarget(ctx context.Context, dir string) (goTarget, error) {
+	netlog.Subprocess("go env -json GOOS GOARCH CGO_ENABLED",
+		offline.SubprocessNote("reads the target platform and cgo setting; may download the Go toolchain go.mod names, see GOTOOLCHAIN"))
+
 	env := offline.Env(os.Environ())
 	if env == nil {
 		env = os.Environ()
 	}
-	cmd := exec.CommandContext(ctx, "go", "env", "CGO_ENABLED")
+	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOOS", "GOARCH", "CGO_ENABLED")
 	cmd.Dir = dir
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("go env CGO_ENABLED: %w", err)
+		return goTarget{}, fmt.Errorf("go env: %w", err)
 	}
-	switch v := strings.TrimSpace(string(out)); v {
-	case "0", "1":
-		return v, nil
+	var v struct {
+		GoOS       string `json:"GOOS"`
+		GoArch     string `json:"GOARCH"`
+		CgoEnabled string `json:"CGO_ENABLED"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil {
+		return goTarget{}, fmt.Errorf("decoding go env output: %w", err)
+	}
+	if v.GoOS == "" || v.GoArch == "" {
+		return goTarget{}, fmt.Errorf("go env printed GOOS %q and GOARCH %q", v.GoOS, v.GoArch)
+	}
+	return goTarget{platform: v.GoOS + "/" + v.GoArch, cgo: v.CgoEnabled}, nil
+}
+
+// mergedGraphNote returns the Graph.Notes entry for a chain graph built from the union of both CGO listings, saying
+// why: envErr is the go env failure, cgo the setting it printed. It returns "" when pg is nil or comes from one listing.
+func mergedGraphNote(pg *PackageGraph, cgo string, envErr error) string {
+	if pg == nil || pg.CgoEnabled != "" {
+		return ""
+	}
+	var why string
+	switch {
+	case envErr != nil:
+		why = fmt.Sprintf("the scan's settings could not be read (%v), so the platform is taken from GOOS and GOARCH or unisupply's own", envErr)
+	case cgo != "0" && cgo != "1":
+		why = fmt.Sprintf("go env printed CGO_ENABLED=%q", cgo)
 	default:
-		return "", fmt.Errorf("go env CGO_ENABLED printed %q, want 0 or 1", v)
+		why = fmt.Sprintf("the CGO_ENABLED=%s listing failed or listed no package of the main module", cgo)
 	}
+	return fmt.Sprintf("import_path on %s comes from the CGO_ENABLED=0 and CGO_ENABLED=1 listings merged, because %s; a chain may run through a file the scan did not compile", pg.Platform, why)
 }
 
 // runGraph is the package graph of one listing run.
@@ -148,8 +187,8 @@ func (p *platformList) addGraph(cgo bool, res listResult) {
 
 // packageGraph returns the target's package graph for the CGO_ENABLED setting cgo ("0" or "1", as the go command
 // resolves it): the listing of that setting when its run completed and listed a package of the main module. Otherwise,
-// including when cgo is "" because the setting could not be read, it is the union of both listings and CgoEnabled is
-// "". It returns nil when no run listed a package of the main module.
+// including when cgo is "" because the setting could not be read or is any other value, it is the union of both
+// listings and CgoEnabled is "". It returns nil when no run listed a package of the main module.
 func (p *platformList) packageGraph(cgo string) *PackageGraph {
 	var use []*runGraph
 	picked := ""

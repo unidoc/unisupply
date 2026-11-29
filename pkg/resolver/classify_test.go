@@ -40,6 +40,8 @@ func setGoEnv(t *testing.T) {
 	t.Setenv("GOTOOLCHAIN", "local")
 	t.Setenv("GOWORK", "off")
 	t.Setenv("GOSUMDB", "off")
+	// The developer's go env -w settings (GOOS, GOARCH, CGO_ENABLED) would change the scan target the resolver reads.
+	t.Setenv("GOENV", "off")
 }
 
 func write(t *testing.T, path, content string) {
@@ -96,8 +98,8 @@ func classifyWithNote(t *testing.T, fx fixture, stubs map[string]stubOpts) (*Gra
 		graph.Dependencies[req.Path] = &Dependency{Module: req, Direct: !req.Indirect}
 	}
 
-	warn, note := classifyTestOnlyDeps(context.Background(), mainDir, graph)
-	return graph, warn, note
+	warn, notes := classifyTestOnlyDeps(context.Background(), mainDir, graph)
+	return graph, warn, strings.Join(notes, "\n")
 }
 
 // writeFixture pins the go environment, writes the stub modules and the main

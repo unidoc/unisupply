@@ -13,8 +13,9 @@ import (
 // empty: govulncheck output from before the config message carries no tool or
 // database fields.
 type ScanInfo struct {
-	// Platform is "goos/goarch" of the scan: GOOS and GOARCH from the
-	// environment when set, else those of the running binary.
+	// Platform is "goos/goarch" of the scan: GOOS and GOARCH as the go command resolves them in the project
+	// directory (go env), which counts a `go env -w` setting and the toolchain's own platform. When go env cannot be
+	// read, GOOS and GOARCH from the environment when set, else those of the running binary.
 	Platform string `json:"platform,omitempty"`
 	// GoVersion is the Go release govulncheck analysed with ("go1.26.9"), the one the standard library's advisories were matched
 	// against. When govulncheck's output does not say (it failed before reporting, or an old version) the runner fills in the
@@ -87,8 +88,15 @@ func (i *ScanInfo) apply(raw json.RawMessage) {
 	i.VulnDBLastModified = c.DBLastModified
 }
 
-// scanPlatform is "goos/goarch" for the scan.
-func scanPlatform() string {
+// scanPlatform is "goos/goarch" for the scan: GOOS and GOARCH as the go command resolves them in the project directory
+// (projectEnv, when resolved), which is the platform govulncheck loads the packages for. That counts a `go env -w`
+// setting and the toolchain's own platform when neither is set. When go env could not be read it is GOOS and GOARCH
+// from the environment, else those of the running binary. resolver.scanTarget applies the same rule to the package
+// graph behind import_path.
+func scanPlatform(projectEnv goEnv, resolved bool) string {
+	if resolved && projectEnv.goos != "" && projectEnv.goarch != "" {
+		return projectEnv.goos + "/" + projectEnv.goarch
+	}
 	goos, goarch := os.Getenv("GOOS"), os.Getenv("GOARCH")
 	if goos == "" {
 		goos = runtime.GOOS

@@ -143,8 +143,13 @@ analysis (`--analysis-out`), and only when `reachability` is `"imported"`.
   so it is the graph govulncheck analysed and does not run through a
   `//go:build cgo` file the scan did not compile. If that listing failed or
   listed no package, or the setting could not be read, the union of both
-  listings is used instead. No extra `go list` run is made for the graph; reading
-  the setting is one `go env` call.
+  listings is used instead, and a project note says so and why: the chain may
+  then run through a file the scan did not compile. No extra `go list` run is
+  made for the graph. The platform and the setting are read in one `go env -json
+  GOOS GOARCH CGO_ENABLED` call in the project before the listings (shown in
+  `--network-log`, since it can be the command that downloads the toolchain
+  go.mod names); when it fails, the platform is `GOOS`/`GOARCH` or the running
+  binary's.
 - **Which chain.** The shortest. Equally short chains are ordered by package
   path (the roots first, then each package's imports, both sorted), so the same
   tree always gives the same chain. When an advisory names several vulnerable
@@ -449,7 +454,9 @@ then Pending `known_exploited` if a reached finding with a CVE could be on the l
 ### Scan details
 
 The vulnerability scan records what it ran with (`scanner.ScanInfo`, `Result.ScanInfo`):
-the platform (`goos/goarch`, from `GOOS`/`GOARCH` or the running binary), the Go
+the platform (`goos/goarch` as `go env` resolves it in the project, which counts a
+`go env -w` setting and the toolchain's own platform; from `GOOS`/`GOARCH` or the
+running binary when `go env` fails), the Go
 version, the govulncheck version and the vulnerability database with its
 last-modified time. The govulncheck version is that of `golang.org/x/vuln` in the
 binary's build info (govulncheck runs in a child process of the same unisupply

@@ -20,16 +20,18 @@ type goEnv struct {
 	root     string // GOROOT
 	cgo      string // CGO_ENABLED, "0" or "1"
 	modCache string // GOMODCACHE; may be empty
+	goos     string // GOOS
+	goarch   string // GOARCH
 }
 
-// resolveGoEnv returns the Go version, GOROOT, CGO_ENABLED and GOMODCACHE that the go command resolves
+// resolveGoEnv returns the Go version, GOROOT, CGO_ENABLED, GOMODCACHE, GOOS and GOARCH that the go command resolves
 // when run in dir. An empty dir uses the process working directory, which is
 // where govulncheck resolves its own values, so comparing the two results
 // shows whether the project and the scanner use different toolchains.
-// CGO_ENABLED is read from go env, not the process environment, so the default
-// the go command applies (off without a C compiler) counts.
+// CGO_ENABLED, GOOS and GOARCH are read from go env, not the process environment, so the defaults the go command
+// applies (cgo off without a C compiler, the toolchain's own platform) and a `go env -w` setting count.
 func resolveGoEnv(ctx context.Context, dir string) (goEnv, error) {
-	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOVERSION", "GOROOT", "CGO_ENABLED", "GOMODCACHE")
+	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOVERSION", "GOROOT", "CGO_ENABLED", "GOMODCACHE", "GOOS", "GOARCH")
 	cmd.Dir = dir
 
 	out, err := cmd.Output()
@@ -42,6 +44,8 @@ func resolveGoEnv(ctx context.Context, dir string) (goEnv, error) {
 		GoRoot     string `json:"GOROOT"`
 		CgoEnabled string `json:"CGO_ENABLED"`
 		ModCache   string `json:"GOMODCACHE"`
+		GoOS       string `json:"GOOS"`
+		GoArch     string `json:"GOARCH"`
 	}
 	if err := json.Unmarshal(out, &env); err != nil {
 		return goEnv{}, fmt.Errorf("decoding go env output: %w", err)
@@ -49,7 +53,10 @@ func resolveGoEnv(ctx context.Context, dir string) (goEnv, error) {
 	if env.GoVersion == "" || env.GoRoot == "" {
 		return goEnv{}, fmt.Errorf("go env returned an empty GOVERSION (%q) or GOROOT (%q)", env.GoVersion, env.GoRoot)
 	}
-	return goEnv{version: env.GoVersion, root: env.GoRoot, cgo: env.CgoEnabled, modCache: env.ModCache}, nil
+	return goEnv{
+		version: env.GoVersion, root: env.GoRoot, cgo: env.CgoEnabled, modCache: env.ModCache,
+		goos: env.GoOS, goarch: env.GoArch,
+	}, nil
 }
 
 // govulncheckEnv returns the environment for the govulncheck run, in either mode

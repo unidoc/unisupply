@@ -3,8 +3,8 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"runtime"
 	"runtime/debug"
-	"strings"
 	"testing"
 	"time"
 )
@@ -38,13 +38,21 @@ func TestParseGovulncheck_NoConfigMessageLeavesInfoEmpty(t *testing.T) {
 func TestScanPlatform(t *testing.T) {
 	t.Setenv("GOOS", "plan9")
 	t.Setenv("GOARCH", "mips")
-	if got := scanPlatform(); got != "plan9/mips" {
-		t.Errorf("got %q", got)
+	// What go env resolved in the project wins over the environment and the binary.
+	if got := scanPlatform(goEnv{goos: "windows", goarch: "arm64"}, true); got != "windows/arm64" {
+		t.Errorf("resolved: got %q, want windows/arm64", got)
+	}
+	// Without a resolved go env: the environment, then the binary.
+	if got := scanPlatform(goEnv{goos: "windows", goarch: "arm64"}, false); got != "plan9/mips" {
+		t.Errorf("unresolved: got %q, want plan9/mips", got)
+	}
+	if got := scanPlatform(goEnv{}, true); got != "plan9/mips" {
+		t.Errorf("resolved without GOOS/GOARCH: got %q, want plan9/mips", got)
 	}
 	t.Setenv("GOOS", "")
 	t.Setenv("GOARCH", "")
-	if got := scanPlatform(); !strings.Contains(got, "/") || strings.HasPrefix(got, "/") || strings.HasSuffix(got, "/") {
-		t.Errorf("got %q, want goos/goarch of the binary", got)
+	if got, want := scanPlatform(goEnv{}, false), runtime.GOOS+"/"+runtime.GOARCH; got != want {
+		t.Errorf("got %q, want %q (the binary's)", got, want)
 	}
 }
 
