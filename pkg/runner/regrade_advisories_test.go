@@ -1111,3 +1111,69 @@ func TestStoreOwnLookupsOnly_FixesAndModules(t *testing.T) {
 		t.Error("the module status was not written")
 	}
 }
+
+// Run with the lookups moved to the grade (SkipAdvisoryLookups and GradeAdvisoryLookups) gives the grade Run gives without
+// them, when every source answers: the same enricher and catalogs answer either way. The scanner stub stands in for the scan
+// with its lookups (what the enricher sets) and without them (nothing), and the sources answer the grade's lookups alike.
+func TestRun_LookupsAtGradeTimeMatchRun(t *testing.T) {
+	dir := depModule(t)
+	stubAdvisorySources(t, map[string]string{
+		"GO-2025-0011": osvRecord("GO-2025-0011", "HIGH", "CVE-2025-0011"),
+		"GO-2025-0012": osvRecord("GO-2025-0012", "MEDIUM", "CVE-2025-0012"),
+	}, nil, "CVE-2025-0012")
+	epss, pct := 0.25, 0.5
+	published := time.Date(2025, 11, 1, 0, 0, 0, 0, time.UTC)
+	looked := []scanner.Vulnerability{
+		{ID: "GO-2025-0011", Aliases: []string{"CVE-2025-0011"}, Severity: "HIGH", SeveritySource: "osv", Reachability: "called",
+			EnrichmentAttempted: true, KEVChecked: true, EPSSScore: &epss, EPSSPercentile: &pct, EPSSDate: "2026-01-01", PublishedAt: &published},
+		{ID: "GO-2025-0012", Aliases: []string{"CVE-2025-0012"}, Severity: "MEDIUM", SeveritySource: "osv", Reachability: "imported",
+			EnrichmentAttempted: true, KEVChecked: true, InKEV: true, KEVDateAdded: "2025-12-01", EPSSScore: &epss, EPSSPercentile: &pct,
+			EPSSDate: "2026-01-01", PublishedAt: &published},
+	}
+	prev := scanVulns
+	t.Cleanup(func() { scanVulns = prev })
+	scanVulns = func(_ context.Context, _ string, opts scanner.VulnScanOptions) (map[string][]scanner.Vulnerability, []string, bool, error) {
+		if opts.Info != nil {
+			*opts.Info = scanner.ScanInfo{Platform: "linux/amd64", GoVersion: "go1.26.0"}
+		}
+		out := slices.Clone(looked)
+		if opts.SkipAdvisoryLookups {
+			for i := range out {
+				scanner.ClearAdvisoryAnswer(&out[i])
+			}
+		}
+		return map[string][]scanner.Vulnerability{lookupDep: out}, nil, true, nil
+	}
+
+	run := func(skip bool) *Result {
+		t.Helper()
+		res, err := Run(context.Background(), Options{Path: dir, DirectOnly: true, Now: gradeDate, Timeout: time.Second, Facts: lookupStore(t),
+			SkipAdvisoryLookups: skip, GradeAdvisoryLookups: skip})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	want, got := run(false), run(true)
+	// go mod verify cannot run without the network, so the grade is Pending on the checksum; the rows are graded all the same
+	var letter string
+	for _, r := range want.Grade.Rows {
+		if r.Module == lookupDep {
+			letter = string(r.Letter)
+		}
+	}
+	if letter != "D" {
+		t.Fatalf("the dependency's row is %q, want D (a called high): %+v", letter, want.Grade.Rows)
+	}
+	a, _ := json.Marshal(got.Grade)
+	b, _ := json.Marshal(want.Grade)
+	if string(a) != string(b) {
+		t.Errorf("the grade with the lookups at grade time differs:\n%s\n%s", a, b)
+	}
+	for _, id := range []string{"GO-2025-0011", "GO-2025-0012"} {
+		g, w := gradedVuln(t, got, id), gradedVuln(t, want, id)
+		if g.Severity != w.Severity || g.InKEV != w.InKEV || g.KEVChecked != w.KEVChecked || *g.EPSSScore != *w.EPSSScore {
+			t.Errorf("%s: %+v, want %+v", id, g, w)
+		}
+	}
+}
