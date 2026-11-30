@@ -18,23 +18,25 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   again"). In `--called-pass auto` the called pass runs more often for such an analysis, since its test sees no severity. It is
   for a host that grades an analysis it did not make, or made earlier.
 - **`runner.Options.GradeAdvisoryLookups`** makes `Grade` look up again the severities and known-exploited statuses a version 1
-  analysis failed to get. **`runner.Options.MaxAdvisoryLookups`** caps the advisories one grade sends a lookup request for
-  (zero or less means 200); a fresh fact or a cached answer takes no slot, and each grade starts its pass over the advisories at
-  a place taken from the clock, so a large analysis converges over grades and advisories that keep failing cannot starve the
-  rest. The lookups have 5 minutes, or half the caller's remaining time. Each answer is written to the facts store stamped with when it
-  was looked up, and never replaces a newer fact.
+  analysis failed to get. **`runner.Options.MaxAdvisoryLookups`** caps the advisories one grade sends a lookup request for (zero
+  or less means 200); a fresh fact or a cached answer takes no slot, and each grade starts its pass over the advisories at a
+  random place, so a large analysis converges over grades and advisories that keep failing cannot starve the rest. The lookups
+  have 5 minutes, or half the caller's remaining time. Each answer is written to the facts store stamped with when it was looked
+  up, and never replaces a newer fact.
 - **`runner.Options.StoreOwnLookupsOnly`** makes `Grade` write to the facts store only what it learned from a source itself: its
   advisory answers, the fix dates that are the module proxy's and the module statuses. The grade of a version 2 analysis writes
-  by the same rules whatever the option says.
+  by the same rules whatever the option says. `Grade` now drops what an analysis says of the Go release a standard library fix
+  needs (`fix_requires_go` on a `stdlib` finding), with or without a store and the new options: a standard library fix needs
+  none, and the grade gives none.
 - **`scanner.VulnEnricher.LookupAdvisory`** looks an advisory up by its ID alone, following the aliases of OSV's own record of
   the ID; a 404 on that record, or a record of another ID, is a failed lookup. Its answers (`scanner.AdvisoryAnswer`) are kept
   in their own cache files. **`VulnEnricher.CachedAdvisory`** gives the same answer from the cache alone,
   **`scanner.ValidVulnID`** says whether an ID may be looked up, and **`scanner.ClearAdvisoryAnswer`** removes a finding's
   advisory answers. `VulnScanOptions.SkipAdvisoryLookups` is the scanner's side of the option. The enricher's cache entries, the
-  alias entries included, are now written atomically. A lookup by ID that finds no record of the ID, or a record of another ID,
-  is cached for a day. **`VulnEnricher.Enrich`** (and so every scan) no longer caches a failed lookup when its context has
-  ended (cancelled or past its deadline): the next scan asks again instead of reading the failure for an hour. A failure from
-  running out of the NVD budget (`DefaultEnrichBudget`) is still cached as before.
+  alias entries included, are now written atomically. A lookup by ID answered with the record of another ID is cached for a day.
+  **`VulnEnricher.Enrich`** (and so every scan) no longer caches a failed lookup when its context has ended (cancelled or past
+  its deadline): the next scan asks again instead of reading the failure for an hour. A failure from running out of the NVD
+  budget (`DefaultEnrichBudget`) is still cached as before.
 - **`grade.rows[].severity_unknown`** lists, sorted, the advisories of a row whose severity lookup failed. When one of them could
   change the letter the grade is Pending on `severity_lookup`, as before; otherwise the letter stands and the list says which
   severities it was given without. It is set with or without the new options and changes no letter or score. In Go:

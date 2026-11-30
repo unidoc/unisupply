@@ -957,7 +957,7 @@ func (e *VulnEnricher) ensureCacheDir() error {
 }
 
 // loadCache returns a cached enrichResult, with the time its entry was written, if one exists and is still within its
-// TTL (24h for successes and for no record or another ID's record, 1h for other failures and unscored answers). Returns
+// TTL (24h for successes and for another ID's record, 1h for other failures and unscored answers). Returns
 // ok false on any miss or error, including a version mismatch — which acts
 // as a one-time self-healing invalidation when the on-disk shape changes.
 func (e *VulnEnricher) loadCache(id string, byID bool) (res *enrichResult, fetchedAt time.Time, ok bool) {
@@ -982,13 +982,13 @@ func (e *VulnEnricher) loadCache(id string, byID bool) (res *enrichResult, fetch
 
 	// Failures and unscored answers share the short TTL. Unscored is an
 	// answer, but a fresh advisory's score is often published within days,
-	// and rechecking hourly picks it up sooner. A lookup by ID that found no
-	// record of the ID, or a record of another ID, keeps the long TTL: that
-	// does not change from one hour to the next, and an invented ID must not
-	// come back every hour to take a lookup.
+	// and rechecking hourly picks it up sooner. A lookup by ID answered with
+	// the record of another ID keeps the long TTL: that does not change from
+	// one hour to the next. A 404 on the ID's own record keeps the short one,
+	// since OSV may not have taken a new advisory in yet.
 	ttl := cacheTTL
 	switch {
-	case entry.Result != nil && (entry.Result.Source == sourceNoRecord || entry.Result.Source == sourceOtherRecord):
+	case entry.Result != nil && entry.Result.Source == sourceOtherRecord:
 	case entry.Result == nil || entry.Result.Source == "none" || entry.Result.Source == "unscored" || entry.Result.Severity == "":
 		ttl = cacheFailTTL
 		if entry.Result != nil && entry.Result.Source == "none" && entry.Result.RateLimited {

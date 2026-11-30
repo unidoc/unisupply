@@ -424,14 +424,15 @@ A stored "unscored" (every source answered, none published a severity) is an ans
 looked up again while the fact is fresh. For a version 1 analysis the facts newer than it are applied first, so a known severity
 stays the analysis's with or without a store.
 
-The known-exploited status follows the same table, with "known" meaning checked against CISA's catalog, and a fact whose advisory
-has no CVE answers the question. When only the known-exploited status is missing, the catalog answers it without a lookup and
-nothing is stored by the lookups (by default a version 1 analysis's own facts are still written, as before): by the CVE of a fresh fact when there is one, and otherwise, for a version 1 finding (which is checked only
-when it has a CVE alias), by the finding's own CVE alias. A version 2 finding never uses the analysis's CVE: without a fact that
-names one, it is looked up. For a version 2 analysis the EPSS scores come from FIRST at grade time, the catalog's age (`notes`,
-`known_exploited`) is that of the grade's own copy, and each finding's aliases are those of OSV's record or of the fact when the
-grade learned them, so the analysis's aliases do not decide whether a known-exploited check counts as missing. A version 2
-finding of a private module is never looked up: its severity is a failed lookup.
+The known-exploited status follows the same table, with "known" meaning checked against CISA's catalog, and a fact whose
+advisory has no CVE answers the question. When only the known-exploited status is missing, the catalog answers it without a
+lookup and nothing is stored by the lookups (by default a version 1 analysis's own facts are still written, as before): by the
+CVE of a fresh fact when there is one, and otherwise, for a version 1 finding (which is checked only when it has a CVE alias),
+by the finding's own CVE alias. A version 2 finding never uses the analysis's CVE: without a fact that names one, it is looked
+up. For a version 2 analysis the EPSS scores come from FIRST at grade time, the catalog's age (`notes`, `known_exploited`) is
+that of the grade's own copy, and each finding's aliases are those of OSV's record or of the fact when the grade learned them,
+so the analysis's aliases do not decide whether a known-exploited check counts as missing. A version 2 finding of a private
+module is never looked up: its severity is a failed lookup.
 
 A lookup takes the advisory's ID alone. The aliases it follows (GHSA and CVE records on OSV, then NVD and GitHub by CVE) and the
 CVE it checks against CISA's catalog are those of OSV's own record of the ID, never the analysis's, so an analysis cannot choose
@@ -443,22 +444,23 @@ Each answer (a severity, or "unscored") is written to the facts store as it arri
 read, and stamped with the time it was looked up; an answer from the enricher's cache keeps the time of the lookup that filled
 the cache. A stamp later than the date of the grade counts as fresh. A fact already in the store is never replaced by an older
 answer, and the analysis's own word is not written over an answer the grade stored. A lookup that failed is not stored; the
-enricher's own cache decides when it is asked again: after a day for an ID OSV has no record of or answers with another ID's
-record, after one hour for other failures, and two minutes after a rate limit. A lookup cut off by the deadline is not cached.
+enricher's own cache decides when it is asked again: after a day for an ID OSV answers with another ID's record, after one hour
+for other failures (a 404 on the ID's own record included), and two minutes after a rate limit. A lookup cut off by the deadline
+is not cached.
 
 One grade sends a lookup request for at most `runner.Options.MaxAdvisoryLookups` distinct advisories (200 when zero or less).
 Only an advisory that costs a request takes a slot. One that a fresh fact answers, one the catalog answers as above, a malformed
 ID, and one answered from the enricher's own cache (a cached failure included) do not; the cache is read first, so a cached
 answer is used even past the cap. An analysis with more advisories than the cap converges, with or without a store: each grade
 answers up to the cap's advisories, and the next takes them from the store or the cache and looks up others. Each grade starts
-its pass over the sorted IDs at a place taken from the clock, so advisories that keep failing cannot take the slots on every
-grade, wherever they sort: on every grade each advisory not yet answered is asked with a chance of at least the cap over the
-number of the analysis's advisories, and a failure takes no slot while the cache holds it. EPSS, which the grade does not read,
-is asked for at most the first `MaxAdvisoryLookups` CVEs. The lookups have 5 minutes, or half the time left before the caller's deadline when that is earlier,
-and within it the enricher's budget for NVD's pacing (3 minutes); the facts store is read and written with the caller's own
-time. An advisory past the cap or the time, or any advisory when offline, is a failed lookup with no request, though a fresh fact
-or the enricher's cache still answers it. A failed lookup is Pending (`severity_lookup`) when its severity could change the
-letter, and listed in `severity_unknown` when it could not.
+its pass over the sorted IDs at a random place, so advisories that keep failing cannot take the slots on every grade, wherever
+they sort: on every grade each advisory not yet answered is asked with a chance of at least the cap over the number of the
+analysis's advisories, and a failure takes no slot while the cache holds it. EPSS, which the grade does not read, is asked for
+at most the first `MaxAdvisoryLookups` CVEs. The lookups have 5 minutes, or half the time left before the caller's deadline when
+that is earlier, and within it the enricher's budget for NVD's pacing (3 minutes); the facts store is read and written with the
+caller's own time. An advisory past the cap or the time, or any advisory when offline, is a failed lookup with no request,
+though a fresh fact or the enricher's cache still answers it. A failed lookup is Pending (`severity_lookup`) when its severity
+could change the letter, and listed in `severity_unknown` when it could not.
 
 A version 2 analysis has no word on a fix date either: for it the grade writes a fix only when its date is the module proxy's.
 `runner.Options.StoreOwnLookupsOnly` makes the grade write only what it learned from a source itself: its advisory answers, the

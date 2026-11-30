@@ -1251,3 +1251,70 @@ func TestRun_LookupsAtGradeTimeMatchRun(t *testing.T) {
 		}
 	}
 }
+
+// The default start of a grade's pass varies from grade to grade over every place, whatever the number of IDs.
+func TestLookupStart_Varies(t *testing.T) {
+	for _, n := range []int{500, 1000} {
+		seen := map[int]bool{}
+		for range 200 {
+			start := lookupStart() % n
+			if start < 0 {
+				start += n
+			}
+			seen[start] = true
+		}
+		if len(seen) <= 50 {
+			t.Errorf("%d IDs: %d distinct starts in 200 grades", n, len(seen))
+		}
+	}
+}
+
+// A fresh standard library fix in the store gives its date, not a Go release stored with it earlier.
+func TestResolveFixes_StoredStdlibFixHasNoGoRelease(t *testing.T) {
+	ctx := context.Background()
+	store := facts.NewMemory()
+	_ = store.PutFix(ctx, &facts.Fix{Module: stdlibModule, Version: "go1.26.9", ReleasedAt: time.Date(2025, 12, 5, 0, 0, 0, 0, time.UTC),
+		Source: scanner.FixDateModuleProxy, RequiresGo: "9.99", FetchedAt: gradeDate})
+	vulns := map[string][]scanner.Vulnerability{stdlibModule: {{ID: "GO-1", FixedVersion: "go1.26.9"}}}
+	resolveFixes(ctx, &factReader{store: store, date: gradeDate, analysed: gradeDate}, scanner.FixDateOptions{}, vulns)
+	if v := vulns[stdlibModule][0]; v.FixReleasedAt == nil || v.FixDateSource != scanner.FixDateModuleProxy || v.FixRequiresGo != "" {
+		t.Errorf("finding = %+v", v)
+	}
+}
+
+// Under StoreOwnLookupsOnly a grade still writes the module statuses it read itself.
+func TestGrade_StoreOwnLookupsOnlyWritesModuleStatuses(t *testing.T) {
+	const dep = "example.org/dep"
+	stubAdvisorySources(t, nil, nil)
+	inner := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = inner })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "proxy.golang.org" {
+			return inner.RoundTrip(r)
+		}
+		reply := func(body string) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: r}, nil
+		}
+		switch p := r.URL.Path; {
+		case strings.HasSuffix(p, "/@v/list"):
+			return reply("v1.0.0\n")
+		case strings.HasSuffix(p, ".mod"):
+			return reply("module " + dep + "\n\ngo 1.21\n")
+		case strings.HasSuffix(p, ".info"), strings.HasSuffix(p, "/@latest"):
+			return reply(`{"Version":"v1.0.0","Time":"2025-11-01T00:00:00Z","Origin":{"VCS":"git","URL":"https://gitlab.com/example/dep"}}`)
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: r}, nil
+	})
+	an := lookupAnalysis(1, gradeDate)
+	an.Graph.Dependencies = map[string]*resolver.Dependency{
+		dep: {Module: parser.Module{Path: dep, Version: "v1.0.0"}, Direct: true, UsedBy: []string{"github.com/example/app"}},
+	}
+	an.Vulns = map[string][]scanner.Vulnerability{}
+	store := facts.NewMemory()
+	if _, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: 5 * time.Second, StoreOwnLookupsOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if m, ok, _ := store.GetModule(context.Background(), dep, "v1.0.0"); !ok {
+		t.Errorf("the module status was not written: %+v", m)
+	}
+}

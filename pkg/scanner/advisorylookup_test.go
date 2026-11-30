@@ -261,9 +261,10 @@ func TestAdvisoryAnswer_FetchedAt(t *testing.T) {
 	}
 }
 
-// No record of the ID, or a record of another ID, does not change from one hour to the next: the failure is cached as long as
-// an answer, so invented IDs do not come back to take a grade's lookups every hour. Other failures keep the short TTL.
-func TestLookupAdvisory_NoRecordAndOtherRecordAreCachedADay(t *testing.T) {
+// A record of another ID does not change from one hour to the next: that failure is cached as long as an answer. A 404 on the
+// ID's own record is an ordinary failure, cached for an hour, since OSV may not have taken the advisory in yet; so is a failed
+// request.
+func TestLookupAdvisory_OtherRecordIsCachedADay(t *testing.T) {
 	rt, asked := osvRecords(t, map[string]string{"GO-2026-0030": `{"id":"GO-2026-9030"}`}, http.StatusOK)
 	looked := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	now := looked
@@ -273,17 +274,21 @@ func TestLookupAdvisory_NoRecordAndOtherRecordAreCachedADay(t *testing.T) {
 			t.Fatalf("%s: answer = %+v", id, a)
 		}
 	}
+	now = looked.Add(50 * time.Minute)
+	if a, ok := e.CachedAdvisory("GO-2026-0404"); !ok || !a.Failed {
+		t.Errorf("a 404 after 50 minutes: cached = %+v %v, want the failure still cached", a, ok)
+	}
+	now = looked.Add(2 * time.Hour)
+	if _, ok := e.CachedAdvisory("GO-2026-0404"); ok {
+		t.Error("a 404 on the ID's own record is cached for more than an hour")
+	}
 	now = looked.Add(23 * time.Hour)
-	for _, id := range []string{"GO-2026-0404", "GO-2026-0030"} {
-		if a, ok := e.CachedAdvisory(id); !ok || !a.Failed {
-			t.Errorf("%s after 23 hours: cached = %+v %v, want the failure still cached", id, a, ok)
-		}
+	if a, ok := e.CachedAdvisory("GO-2026-0030"); !ok || !a.Failed {
+		t.Errorf("another ID's record after 23 hours: cached = %+v %v, want the failure still cached", a, ok)
 	}
 	now = looked.Add(25 * time.Hour)
-	for _, id := range []string{"GO-2026-0404", "GO-2026-0030"} {
-		if _, ok := e.CachedAdvisory(id); ok {
-			t.Errorf("%s after 25 hours is still cached", id)
-		}
+	if _, ok := e.CachedAdvisory("GO-2026-0030"); ok {
+		t.Error("another ID's record after 25 hours is still cached")
 	}
 	if len(asked) != 2 {
 		t.Errorf("requests = %v", asked)
@@ -361,5 +366,34 @@ func TestRecordAliases_PrefixesAndCap(t *testing.T) {
 	}
 	if got := recordAliases("GO-2026-0001", many); len(got) != maxRecordAliases || got[0] != "CVE-2026-0000" {
 		t.Errorf("%d aliases, first %q", len(got), got[0])
+	}
+}
+
+// An alias entry is replaced by a rename, never written in place, so a reader sees the old entry or the new one, never part of
+// one: a hard link to the old file keeps the old content, and no temporary file is left behind.
+func TestSaveAliasCache_ReplacesTheFile(t *testing.T) {
+	e := newEnricherWithTransport(t, roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF }), "", nil)
+	e.saveAliasCache("GHSA-mmmm-nnnn-pppp", "LOW")
+	path := e.aliasCacheFilePath("GHSA-mmmm-nnnn-pppp")
+	old, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "old.json")
+	if err := os.Link(path, link); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	e.saveAliasCache("GHSA-mmmm-nnnn-pppp", "CRITICAL")
+	if sev, hit := e.loadAliasCache("GHSA-mmmm-nnnn-pppp"); !hit || sev != "CRITICAL" {
+		t.Errorf("entry = %q %v", sev, hit)
+	}
+	if kept, _ := os.ReadFile(link); string(kept) != string(old) {
+		t.Errorf("the entry was written in place: the old file now holds %s", kept)
+	}
+	if tmp, _ := filepath.Glob(filepath.Join(e.cacheDir, "tmp-*")); len(tmp) != 0 {
+		t.Errorf("temporary files left: %v", tmp)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != cacheFileMode {
+		t.Errorf("mode = %v %v", fi, err)
 	}
 }

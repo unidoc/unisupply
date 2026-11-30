@@ -192,7 +192,10 @@ func resolveFixes(ctx context.Context, fr *factReader, opts scanner.FixDateOptio
 			}
 			if fx, ok, err := fr.store.GetFix(ctx, path, v.FixedVersion); err == nil && ok && facts.Fresh(fx.FetchedAt, fr.date, fr.pol().Fix) {
 				t := fx.ReleasedAt
-				v.FixReleasedAt, v.FixDateSource, v.FixRequiresGo = &t, fx.Source, fx.RequiresGo
+				v.FixReleasedAt, v.FixDateSource = &t, fx.Source
+				if path != stdlibModule {
+					v.FixRequiresGo = fx.RequiresGo
+				}
 				v.DaysUnpatched = daysBetween(fr.date, t)
 				continue
 			}
