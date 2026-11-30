@@ -73,6 +73,13 @@ type VulnScanOptions struct {
 	// NeedsCalledPass is the "could this change the letter?" test for CalledPassAuto. Nil means every scan needs the
 	// called pass, so a caller that does not grade gets the old behaviour.
 	NeedsCalledPass NeedsCalledPassFunc
+
+	// SkipAdvisoryLookups leaves out the severity enrichment and the EPSS and known-exploited lookups: no request goes to
+	// OSV, NVD, GitHub's advisory API, CISA or FIRST, and every finding is returned without a severity, a severity source,
+	// an enrichment state, EPSS or known-exploited fields (ClearAdvisoryAnswer), whatever govulncheck's record said. It is
+	// for a host that looks the advisories up when it grades. NeedsCalledPass then sees no severity, so in CalledPassAuto
+	// the called pass runs whenever an advisory's package is imported.
+	SkipAdvisoryLookups bool
 }
 
 // govulncheck's -scan levels: the imported pass and the called pass.
@@ -265,6 +272,31 @@ func (r *govulncheckRun) pass(ctx context.Context, level string, warnings []stri
 		return nil, append(warnings, err.Error()), false, scanErr
 	}
 
+	if r.opts.SkipAdvisoryLookups {
+		for _, modVulns := range results {
+			for i := range modVulns {
+				ClearAdvisoryAnswer(&modVulns[i])
+			}
+		}
+	} else {
+		warnings = r.lookUpAdvisories(ctx, results, warnings)
+	}
+
+	// A non-nil exitErr means govulncheck failed even though it emitted parseable
+	// output, so the results are partial. Report the axis as unmeasured rather
+	// than scoring an incomplete scan as a complete one.
+	if scanErr != nil {
+		return results, warnings, false, scanErr
+	}
+	if level == scanLevelSymbol {
+		MarkCallPathChecked(results)
+	}
+	return results, warnings, true, nil
+}
+
+// lookUpAdvisories enriches the severity of every finding that has none (OSV, NVD, GitHub) and sets EPSS and the
+// known-exploited status from their catalogs. It returns warnings with the lookups' own appended.
+func (r *govulncheckRun) lookUpAdvisories(ctx context.Context, results map[string][]Vulnerability, warnings []string) []string {
 	// Enrich UNKNOWN-severity vulnerabilities via OSV + GHSA.
 	enricher := NewVulnEnricher(VulnEnricherOptions{GitHubToken: r.opts.GitHubToken, NVDAPIKey: r.opts.NVDAPIKey})
 	var enrichWarnings []string
@@ -287,17 +319,7 @@ func (r *govulncheckRun) pass(ctx context.Context, level string, warnings []stri
 	if r.opts.Info != nil && !kevStale.IsZero() {
 		r.opts.Info.KEVStaleSince = &kevStale
 	}
-
-	// A non-nil exitErr means govulncheck failed even though it emitted parseable
-	// output, so the results are partial. Report the axis as unmeasured rather
-	// than scoring an incomplete scan as a complete one.
-	if scanErr != nil {
-		return results, warnings, false, scanErr
-	}
-	if level == scanLevelSymbol {
-		MarkCallPathChecked(results)
-	}
-	return results, warnings, true, nil
+	return warnings
 }
 
 // modCache is the module cache that published text is cut of. The project's go env gives it; when that failed (the

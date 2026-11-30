@@ -457,3 +457,49 @@ func TestScanStatusOf_OfflineIsPendingNotFailed(t *testing.T) {
 		t.Errorf("offline, a typed failure still fails: %+v", st)
 	}
 }
+
+// An analysis made without the advisory lookups asks the scanner to skip them, says so, is schema version 2, and carries no
+// severity, enrichment state, EPSS or known-exploited status, whatever the scanner returned.
+func TestAnalyse_SkipAdvisoryLookups(t *testing.T) {
+	dir := depModule(t)
+	stubGitHub(t, http.StatusOK)
+	score := 0.5
+	var skipAsked []bool
+	prev := scanVulns
+	t.Cleanup(func() { scanVulns = prev })
+	scanVulns = func(_ context.Context, _ string, opts scanner.VulnScanOptions) (map[string][]scanner.Vulnerability, []string, bool, error) {
+		skipAsked = append(skipAsked, opts.SkipAdvisoryLookups)
+		return map[string][]scanner.Vulnerability{"github.com/example/dep": {{
+			ID: "GO-2025-0001", Aliases: []string{"CVE-2025-0001"}, Severity: "HIGH", SeveritySource: "osv", Reachability: "called",
+			EnrichmentAttempted: true, KEVChecked: true, InKEV: true, EPSSScore: &score,
+		}}}, nil, true, nil
+	}
+
+	an, err := Analyse(context.Background(), Options{Path: dir, DirectOnly: true, Now: gradeDate, SkipAdvisoryLookups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if an.SchemaVersion != 2 || an.AdvisoryLookups != AdvisoryLookupsSkipped {
+		t.Errorf("schema %d, advisory lookups %q", an.SchemaVersion, an.AdvisoryLookups)
+	}
+	v := an.Vulns["github.com/example/dep"][0]
+	if v.Severity != "" || v.SeveritySource != "" || v.EnrichmentAttempted || v.KEVChecked || v.InKEV || v.EPSSScore != nil {
+		t.Errorf("finding = %+v", v)
+	}
+	if len(v.Aliases) != 1 || v.Reachability != "called" {
+		t.Errorf("what the scan found about the code must stay: %+v", v)
+	}
+
+	// by default the lookups are made, and the analysis is what it was
+	def, err := Analyse(context.Background(), Options{Path: dir, DirectOnly: true, Now: gradeDate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(def)
+	if def.SchemaVersion != AnalysisSchemaVersion || strings.Contains(string(raw), "advisory_lookups") || def.Vulns["github.com/example/dep"][0].Severity != "HIGH" {
+		t.Errorf("default analysis: schema %d, %s", def.SchemaVersion, raw)
+	}
+	if len(skipAsked) != 2 || !skipAsked[0] || skipAsked[1] {
+		t.Errorf("the scanner was asked to skip the lookups: %v, want [true false]", skipAsked)
+	}
+}

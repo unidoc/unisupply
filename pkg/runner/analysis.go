@@ -25,6 +25,13 @@ import (
 // code that grades it; a reader that finds another value must analyse again.
 const AnalysisSchemaVersion = 1
 
+// AdvisoryLookupsSkipped is Analysis.AdvisoryLookups for an analysis made with Options.SkipAdvisoryLookups.
+const AdvisoryLookupsSkipped = "skipped"
+
+// analysisSchemaSkippedLookups is the schema version of an analysis made without the advisory lookups. A reader that graded
+// it without looking the advisories up would read every severity as unpublished, so a reader that cannot must refuse it.
+const analysisSchemaSkippedLookups = 2
+
 // Analysis is what unisupply learns from a module's code and nothing that depends on the day: the build list with how each
 // module is reached, the requirement graph, the integrity audit of go.mod and go.sum, and govulncheck's findings with their
 // tiers (called, imported, graph-only), call paths and the severity and known-exploited status they had at AnalysedAt.
@@ -34,6 +41,10 @@ const AnalysisSchemaVersion = 1
 // An analysis whose VulnScan did not run, or that was Interrupted, is not final; Complete says so.
 type Analysis struct {
 	SchemaVersion int `json:"schema_version"`
+	// AdvisoryLookups is "skipped" when the analysis was made without the advisory lookups (Options.SkipAdvisoryLookups):
+	// its findings carry no severity, severity source, enrichment state, EPSS or known-exploited status, its SchemaVersion
+	// is 2, and Grade looks them up. Empty means they were made, as in every analysis before the field existed.
+	AdvisoryLookups string `json:"advisory_lookups,omitempty"`
 	// Identity is everything the analysis depends on; Identity.Key() is its key in a store.
 	Identity Identity `json:"identity"`
 	// AnalysedAt is when the analysis was made.
@@ -196,8 +207,9 @@ var fetchVulnIndex = func(ctx context.Context, timeout time.Duration) (*vulndb.I
 }
 
 // Analyse analyses the module at opts.Path: everything that does not depend on today's date. See Analysis. Of the options it
-// reads Path, DirectOnly, Timeout, GithubToken and NVDAPIKey (the severity lookups), RequireGithubToken, ScanWorkflows,
-// ScanCI and WorkflowPath, CalledPass, Now (the clock the analysis is made at), SelfVersion and Commit (the identity).
+// reads Path, DirectOnly, Timeout, GithubToken and NVDAPIKey (the severity lookups), SkipAdvisoryLookups, RequireGithubToken,
+// ScanWorkflows, ScanCI and WorkflowPath, CalledPass, Now (the clock the analysis is made at), SelfVersion and Commit (the
+// identity).
 //
 // Like Run, it fails (nil Analysis) only when nothing can be said: no go.mod, the dependency graph cannot be resolved, a
 // panic. A vulnerability scan that fails is recorded in Analysis.VulnScan, and the error is a *scanner.ScanError when the
@@ -291,6 +303,9 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 	if !opts.Now.IsZero() {
 		an.AnalysedAt = opts.Now
 	}
+	if opts.SkipAdvisoryLookups {
+		an.SchemaVersion, an.AdvisoryLookups = analysisSchemaSkippedLookups, AdvisoryLookupsSkipped
+	}
 	st := &analysisState{token: tokenStatus, scanStart: scanStart}
 	var scanInfo scanner.ScanInfo
 
@@ -366,6 +381,14 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 			rep.Done("")
 		}
 		an.Interrupted = ctx.Err() != nil
+	}
+	if opts.SkipAdvisoryLookups {
+		// the scanner returns them cleared; clearing here too keeps the promise whatever scanned the code
+		for _, list := range an.Vulns {
+			for i := range list {
+				scanner.ClearAdvisoryAnswer(&list[i])
+			}
+		}
 	}
 	an.Scan = scanInfoPtr(&scanInfo)
 	an.ToolchainVersion = scanToolchainVersion(ctx, projectDir)

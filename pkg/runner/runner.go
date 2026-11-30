@@ -126,6 +126,13 @@ type Options struct {
 	// does not read it.
 	Facts facts.Store
 
+	// SkipAdvisoryLookups makes Analyse (and Run) leave out the advisory lookups: the severity of each finding (OSV, NVD,
+	// GitHub) and its EPSS and known-exploited status (FIRST, CISA). No request goes to those hosts. The analysis says so
+	// (Analysis.AdvisoryLookups "skipped", SchemaVersion 2), its findings carry none of those fields, and Grade looks them up.
+	// It is for a host that grades an analysis it did not make, or made earlier, and wants the advisory facts to be the
+	// grade's own.
+	SkipAdvisoryLookups bool
+
 	// Now pins scanStart for deterministic scoring (all scanner age/activity
 	// classifications are computed against it). Defaults to
 	// time.Now().UTC().Truncate(24*time.Hour) if zero — the same
@@ -286,6 +293,7 @@ func vulnScanOptions(opts *Options, githubToken string, info *scanner.ScanInfo) 
 	return scanner.VulnScanOptions{
 		GitHubToken: githubToken, NVDAPIKey: opts.NVDAPIKey, Info: info,
 		CalledPass: opts.CalledPass, NeedsCalledPass: calledPassTest(opts.GradeStdlib),
+		SkipAdvisoryLookups: opts.SkipAdvisoryLookups,
 	}
 }
 
