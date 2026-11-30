@@ -19,13 +19,17 @@ import (
 // It is the graph govulncheck analyses: no test files, the GOOS/GOARCH and the CGO_ENABLED setting the go command
 // resolves in the project (go env), which govulncheck inherits. When that CGO_ENABLED listing failed or listed no
 // package of the main module, or the setting could not be read, it is the union of the CGO_ENABLED=0 and
-// CGO_ENABLED=1 listings instead, may then contain a chain through a file the scan did not compile, and Graph.Notes
+// CGO_ENABLED=1 listings instead, may then contain a chain through a file the scan did not compile, and MergedNote
 // says so. Nothing in it is stored with the analysis.
 type PackageGraph struct {
 	Platform   string              // "goos/goarch"
 	CgoEnabled string              // "0" or "1": the CGO_ENABLED listing the graph comes from; "" when the two listings were merged
 	Roots      []string            // the main module's packages (DepOnly false), sorted
 	Imports    map[string][]string // import path -> sorted, deduplicated imports
+	// MergedNote says that the graph is the merged one and why; "" for the graph of one listing. It is not added to
+	// Graph.Notes: the caller adds it once a finding's import_path comes from this graph, so a scan that names no
+	// chain does not carry it.
+	MergedNote string
 }
 
 // ShortestImportPath returns the shortest chain of imports from one of the main module's packages to the nearest of
@@ -137,7 +141,7 @@ func readGoEnvTarget(ctx context.Context, dir string) (goTarget, error) {
 	return goTarget{platform: v.GoOS + "/" + v.GoArch, cgo: v.CgoEnabled}, nil
 }
 
-// mergedGraphNote returns the Graph.Notes entry for a chain graph built from the union of both CGO listings, saying
+// mergedGraphNote returns PackageGraph.MergedNote for a chain graph built from the union of both CGO listings, saying
 // why: envErr is the go env failure, cgo the setting it printed. It returns "" when pg is nil or comes from one listing.
 func mergedGraphNote(pg *PackageGraph, cgo string, envErr error) string {
 	if pg == nil || pg.CgoEnabled != "" {

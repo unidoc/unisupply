@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/unidoc/unisupply/pkg/netlog"
 )
 
 func TestGovulncheckEnv(t *testing.T) {
@@ -251,6 +253,34 @@ func TestResolveGoEnv_EmptyDirUsesProcessDirectory(t *testing.T) {
 	}
 	if env.version == "" || env.root == "" {
 		t.Errorf("got empty values: %q, %q", env.version, env.root)
+	}
+}
+
+// TestResolveGoEnv_NetworkLog checks that both go env calls show in --network-log as a NET SUBPROCESS line saying
+// where they run, since either can download a toolchain. Not parallel: netlog is a process-wide sink.
+func TestResolveGoEnv_NetworkLog(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+	var buf bytes.Buffer
+	netlog.Enable(&buf)
+	t.Cleanup(netlog.Disable)
+
+	if _, err := resolveGoEnv(context.Background(), t.TempDir()); err != nil {
+		t.Fatalf("resolveGoEnv(project): %v", err)
+	}
+	if _, err := resolveGoEnv(context.Background(), ""); err != nil {
+		t.Fatalf("resolveGoEnv(\"\"): %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want two NET lines, got %d: %q", len(lines), buf.String())
+	}
+	for i, where := range []string{"in the project", "in unisupply's working directory"} {
+		if !strings.HasPrefix(lines[i], "NET SUBPROCESS go env -json GOVERSION") || !strings.Contains(lines[i], where) ||
+			!strings.Contains(lines[i], "GOTOOLCHAIN") {
+			t.Errorf("line %d = %q, want a NET SUBPROCESS go env line %s naming GOTOOLCHAIN", i, lines[i], where)
+		}
 	}
 }
 

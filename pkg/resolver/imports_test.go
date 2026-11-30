@@ -416,7 +416,7 @@ func stubGoEnvTarget(t *testing.T, f func() (goTarget, error)) *int {
 
 // TestResolvePackageGraphGoEnvFails checks the fallback: when go env cannot be read, the platform comes from the
 // environment and the merged graph is used, so the shortest chain may run through the cgo-only file; the graph says it
-// is merged and a note says why.
+// is merged and its MergedNote says why. The note is not in Graph.Notes: the runner adds it once a chain uses the graph.
 func TestResolvePackageGraphGoEnvFails(t *testing.T) {
 	host := hostTarget(t)
 	t.Setenv("CGO_ENABLED", "0")
@@ -440,13 +440,16 @@ func TestResolvePackageGraphGoEnvFails(t *testing.T) {
 	if got := g.Packages.ShortestImportPath([]string{"example.com/b/vuln"}); !slices.Equal(got, want) {
 		t.Errorf("ShortestImportPath = %v, want %v (the merged graph)", got, want)
 	}
-	if !hasNote(g, "merged", "no go command") {
-		t.Errorf("Notes = %q, want one saying the chain graph is merged because go env failed", g.Notes)
+	if n := g.Packages.MergedNote; !strings.Contains(n, "merged") || !strings.Contains(n, "no go command") {
+		t.Errorf("MergedNote = %q, want one saying the chain graph is merged because go env failed", n)
+	}
+	if hasNote(g, "merged") {
+		t.Errorf("Notes = %q, want no merged-graph note before a chain uses the graph", g.Notes)
 	}
 }
 
 // TestResolvePackageGraphUnknownCgo checks that a CGO_ENABLED value other than 0 or 1 gives the merged graph and a
-// note naming the value.
+// MergedNote naming the value.
 func TestResolvePackageGraphUnknownCgo(t *testing.T) {
 	host := hostTarget(t)
 	stubGoEnvTarget(t, func() (goTarget, error) { return goTarget{platform: host, cgo: "2"}, nil })
@@ -456,8 +459,8 @@ func TestResolvePackageGraphUnknownCgo(t *testing.T) {
 	if g.Packages == nil || g.Packages.CgoEnabled != "" {
 		t.Fatalf("Graph.Packages = %+v, want the merged graph", g.Packages)
 	}
-	if !hasNote(g, "merged", `CGO_ENABLED="2"`) {
-		t.Errorf("Notes = %q, want one naming CGO_ENABLED=\"2\"", g.Notes)
+	if n := g.Packages.MergedNote; !strings.Contains(n, "merged") || !strings.Contains(n, `CGO_ENABLED="2"`) {
+		t.Errorf("MergedNote = %q, want one naming CGO_ENABLED=\"2\"", n)
 	}
 }
 
@@ -470,8 +473,8 @@ func TestResolvePackageGraphNoNoteForOneListing(t *testing.T) {
 	if g.Packages == nil || g.Packages.CgoEnabled != "0" {
 		t.Fatalf("Graph.Packages = %+v, want the CGO_ENABLED=0 graph", g.Packages)
 	}
-	if hasNote(g, "merged") {
-		t.Errorf("Notes = %q, want no merged-graph note", g.Notes)
+	if hasNote(g, "merged") || g.Packages.MergedNote != "" {
+		t.Errorf("Notes = %q, MergedNote = %q, want no merged-graph note", g.Notes, g.Packages.MergedNote)
 	}
 }
 

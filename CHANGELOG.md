@@ -51,8 +51,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   from the `go list -deps` runs that already classify build membership. The listing is the one for the `CGO_ENABLED` setting
   the go command resolves in the project (`go env CGO_ENABLED`), which is what govulncheck scans with, so the chain does not
   run through a `//go:build cgo` file the scan did not compile. If that listing failed or listed no package, or the setting
-  cannot be read, the union of the `CGO_ENABLED=0` and `=1` listings is used, and a project note (`notes` in the JSON) says
-  so and why.
+  cannot be read, the union of the `CGO_ENABLED=0` and `=1` listings is used, and when a finding's chain comes from it a
+  project note (`notes` in the JSON) says so and why.
   Equally short chains are ordered by package path, so the same tree gives the same chain, and when an advisory names several
   packages the chain leads to the nearest. It is absent with `--direct-only`, when the package listing is unavailable (for
   example `--offline` with a cold module cache), when the scan's platform is not one of the six listed targets (darwin, linux
@@ -114,7 +114,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   with `go env` in the project, and the import chain (`import_path`) comes from that platform's listing; the old rule
   applies only when `go env` fails. Nothing changes when `GOOS` and `GOARCH` are set in the environment, or when neither is
   set anywhere and the Go toolchain is built for the same platform as unisupply. The resolver's `go env` call now runs
-  before the listings and shows in `--network-log` as a `NET SUBPROCESS` line (#155).
+  before the listings, and it and the vulnerability scan's `go env` calls show in `--network-log` as `NET SUBPROCESS` lines,
+  since any of them can download the toolchain a go.mod names (#155).
 - **An empty `GOVERSION=` in the environment no longer sends the standard library scan to the wrong Go.** govulncheck takes
   the last `GOVERSION` entry and, when it is empty, runs `go env` in the directory unisupply was started from; unisupply
   counted the empty entry as set and did not add the project's Go, so the standard-library findings could belong to a

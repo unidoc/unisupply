@@ -91,8 +91,8 @@ func (i *ScanInfo) apply(raw json.RawMessage) {
 // scanPlatform is "goos/goarch" for the scan: GOOS and GOARCH as the go command resolves them in the project directory
 // (projectEnv, when resolved), which is the platform govulncheck loads the packages for. That counts a `go env -w`
 // setting and the toolchain's own platform when neither is set. When go env could not be read it is GOOS and GOARCH
-// from the environment, else those of the running binary. resolver.scanTarget applies the same rule to the package
-// graph behind import_path.
+// from the environment, else those of the running binary. resolver.readGoEnvTarget applies the same rule to the package
+// graph behind import_path, with resolver.scanTarget as its fallback.
 func scanPlatform(projectEnv goEnv, resolved bool) string {
 	if resolved && projectEnv.goos != "" && projectEnv.goarch != "" {
 		return projectEnv.goos + "/" + projectEnv.goarch

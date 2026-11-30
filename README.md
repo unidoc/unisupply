@@ -274,7 +274,7 @@ They are graded as a row named `stdlib` and are not counted in `summary`.
 
 `call_trace` has one object per `call_path` entry, in the same order, with the frame's module, version and source position (`file`, `line`, `column`); `project` is true for the project's own code, and the `"..."` slot is `{"elided": true}`. A frame's position is the call it makes; the last entry's is the vulnerable function's declaration. `file` is relative to that frame's module, and is omitted when govulncheck reports an absolute path or one outside the module; `line` and `column` are kept. `called_symbols` lists the vulnerable symbols found called for the advisory (sorted, at most 20), since `call_path` shows only one; `called_symbols_total` is the count before the cut, and the list is partial when the total is larger (the text and PDF reports then say "20 of N"). Neither field affects scoring or policy.
 
-`import_path` is present only when `reachability` is `"imported"`: the shortest chain of imports from one of the project's own packages (first entry) to the vulnerable package (last entry), taken from the production package graph of `scan.platform` that the build-membership listing already reads, listed with the `CGO_ENABLED` setting the go command resolves (the one govulncheck scans with). If that listing failed or listed no package, or the setting could not be read, the union of both listings is used and a project note says so. It is absent with `--direct-only`, when that listing is unavailable, when the scan's platform is not one of the six listed targets (linux, darwin or windows on amd64 or arm64), and for called and required findings. Like `reachability` it is static analysis: imports behind custom build tags and plugins are not seen. The text and PDF reports print it as `Imported via:`, cut to the first entry, `...` and the last six when it has more than 8 entries; the JSON keeps the whole chain. It does not affect scoring or policy.
+`import_path` is present only when `reachability` is `"imported"`: the shortest chain of imports from one of the project's own packages (first entry) to the vulnerable package (last entry), taken from the production package graph of `scan.platform` that the build-membership listing already reads, listed with the `CGO_ENABLED` setting the go command resolves (the one govulncheck scans with). If that listing failed or listed no package, or the setting could not be read, the union of both listings is used, and when a finding's chain comes from it a project note says so. It is absent with `--direct-only`, when that listing is unavailable, when the scan's platform is not one of the six listed targets (linux, darwin or windows on amd64 or arm64), and for called and required findings. Like `reachability` it is static analysis: imports behind custom build tags and plugins are not seen. The text and PDF reports print it as `Imported via:`, cut to the first entry, `...` and the last six when it has more than 8 entries; the JSON keeps the whole chain. It does not affect scoring or policy.
 
 Absent `epss_score` means EPSS has no score for that CVE (expected — EPSS does
 not score every CVE), the lookup failed, or the vuln has no CVE alias;
@@ -582,8 +582,8 @@ decompressed) reports `? bytes`; a failed request reports `→ error: …` with 
 URL stripped from the error text, so a failure cannot disclose a request path or
 query that the success line would not have printed.
 
-Traffic from child processes (`go mod graph`, the `go env` that reads the
-scan's platform, `go list`, `go mod verify`) cannot be logged per-request, so
+Traffic from child processes (`go mod graph`, the `go env` calls that read the
+scan's platform and Go toolchain, `go list`, `go mod verify`) cannot be logged per-request, so
 it is reported as a `NET SUBPROCESS` lifecycle line naming what the `go`
 toolchain may contact. Requests are
 written to stderr only — `--network-log --format json > out.json` still

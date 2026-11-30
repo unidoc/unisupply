@@ -143,8 +143,9 @@ analysis (`--analysis-out`), and only when `reachability` is `"imported"`.
   so it is the graph govulncheck analysed and does not run through a
   `//go:build cgo` file the scan did not compile. If that listing failed or
   listed no package, or the setting could not be read, the union of both
-  listings is used instead, and a project note says so and why: the chain may
-  then run through a file the scan did not compile. No extra `go list` run is
+  listings is used instead, and when a finding's chain comes from it a project
+  note says so and why: the chain may then run through a file the scan did not
+  compile. No extra `go list` run is
   made for the graph. The platform and the setting are read in one `go env -json
   GOOS GOARCH CGO_ENABLED` call in the project before the listings (shown in
   `--network-log`, since it can be the command that downloads the toolchain

@@ -539,7 +539,7 @@ func (p *platformList) failure() string {
 // The target whose production listing also gives graph.Packages (the chain graph behind import_path) is the platform
 // the go command resolves in dir, read with go env before the listings together with the cgo setting that picks the
 // listing (see PackageGraph). When go env fails, the platform is GOOS/GOARCH or unisupply's own (scanTarget) and the
-// two cgo listings are merged. A merged chain graph adds a note saying why.
+// two cgo listings are merged. A merged chain graph carries a note saying why (PackageGraph.MergedNote).
 func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warning string, notes []string) {
 	// Offline runs the toolchain with GOPROXY=off, so `go list` fails whenever
 	// the module cache is cold. That is the mode working as designed, not a
@@ -577,10 +577,10 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 	for _, p := range platforms {
 		if p.name() == target.platform {
 			// govulncheck scans with the cgo setting the go command resolves in the project, so the graph is that
-			// listing's; otherwise the merged graph is used (see packageGraph) and a note says why.
+			// listing's; otherwise the merged graph is used (see packageGraph) and its MergedNote says why.
 			graph.Packages = p.packageGraph(target.cgo)
-			if n := mergedGraphNote(graph.Packages, target.cgo, envErr); n != "" {
-				notes = append(notes, n)
+			if graph.Packages != nil {
+				graph.Packages.MergedNote = mergedGraphNote(graph.Packages, target.cgo, envErr)
 			}
 		}
 	}

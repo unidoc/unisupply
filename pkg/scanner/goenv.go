@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/unidoc/unisupply/pkg/netlog"
 )
 
 // goVersionEnvPrefix is the environment entry govulncheck reads to override the
@@ -30,7 +32,19 @@ type goEnv struct {
 // shows whether the project and the scanner use different toolchains.
 // CGO_ENABLED, GOOS and GOARCH are read from go env, not the process environment, so the defaults the go command
 // applies (cgo off without a C compiler, the toolchain's own platform) and a `go env -w` setting count.
+//
+// It is logged as a NET SUBPROCESS line, like the other go commands: in a module whose go.mod names a toolchain that is
+// not installed, go env downloads it (GOTOOLCHAIN), and with --direct-only and no dependencies this is the first go
+// command run in the project. It is not run offline (the vulnerability scan is skipped there), so the note does not
+// describe offline settings.
 func resolveGoEnv(ctx context.Context, dir string) (goEnv, error) {
+	where := "in the project"
+	if dir == "" {
+		where = "in unisupply's working directory"
+	}
+	netlog.Subprocess("go env -json GOVERSION GOROOT CGO_ENABLED GOMODCACHE GOOS GOARCH",
+		"reads the Go toolchain and platform "+where+"; may download the Go toolchain a go.mod there names, see GOTOOLCHAIN")
+
 	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOVERSION", "GOROOT", "CGO_ENABLED", "GOMODCACHE", "GOOS", "GOARCH")
 	cmd.Dir = dir
 
