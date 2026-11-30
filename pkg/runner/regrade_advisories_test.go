@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -992,5 +993,121 @@ func TestGrade_FailedLookupThatCannotChangeTheLetterIsListed(t *testing.T) {
 	}
 	if _, ok, _ := store.GetAdvisory(context.Background(), "GO-2025-0008"); ok {
 		t.Error("a failed lookup was stored")
+	}
+}
+
+// With StoreOwnLookupsOnly only what the grade learned itself is written: no advisory from the analysis, no fix dated by the
+// analysis (its date later than the proxy's, or no proxy date at all), but the grade's own advisory answers, the proxy-dated
+// fixes and the module statuses.
+func TestGrade_StoreOwnLookupsOnly(t *testing.T) {
+	ctx := context.Background()
+	stubAdvisorySources(t, map[string]string{"GO-2025-0010": osvRecord("GO-2025-0010", "LOW")}, nil)
+	an := lookupAnalysis(1, gradeDate.Add(-time.Hour),
+		scanner.Vulnerability{ID: "GO-2025-0009", Severity: "HIGH", SeveritySource: "osv", Reachability: "called", EnrichmentAttempted: true},
+		failedLookup("GO-2025-0010"))
+	an.Vulns["stdlib"] = []scanner.Vulnerability{advisoryDatedFix()}
+	store := lookupStore(t)
+	if _, err := Grade(ctx, an, store, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: true, StoreOwnLookupsOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if a, ok, _ := store.GetAdvisory(ctx, "GO-2025-0009"); ok {
+		t.Errorf("the analysis's advisory was stored: %+v", a)
+	}
+	if a, ok, _ := store.GetAdvisory(ctx, "GO-2025-0010"); !ok || a.Severity != "LOW" {
+		t.Errorf("the grade's own answer was not stored: %+v", a)
+	}
+	if fx, ok, _ := store.GetFix(ctx, "stdlib", "go1.26.9"); ok {
+		t.Errorf("a fix dated by the advisory was stored: %+v", fx)
+	}
+
+	// without the option the analysis's word is stored, as before
+	plain := lookupStore(t)
+	if _, err := Grade(ctx, an, plain, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if a, ok, _ := plain.GetAdvisory(ctx, "GO-2025-0009"); !ok || a.Severity != "HIGH" || !a.FetchedAt.Equal(an.AnalysedAt) {
+		t.Errorf("stored = %+v", a)
+	}
+	if fx, ok, _ := plain.GetFix(ctx, "stdlib", "go1.26.9"); !ok || fx.Source != scanner.FixDateAdvisory {
+		t.Errorf("without the option the advisory-dated fix is stored, as before: %+v", fx)
+	}
+}
+
+// advisoryDatedFix is a standard-library finding whose fix date can only be the advisory's: the module proxy cannot be reached
+// in these tests, and the standard library needs no go.mod read for its fix to be stored.
+func advisoryDatedFix() scanner.Vulnerability {
+	published := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
+	return scanner.Vulnerability{ID: "GO-2025-0030", Reachability: "imported", FixedVersion: "go1.26.9", FixPublishedAt: &published}
+}
+
+// An analysis made without the lookups has no word on a fix date either: whatever StoreOwnLookupsOnly says, only a fix date
+// that is the module proxy's is written for it.
+func TestGrade_SkippedAnalysisWritesNoAdvisoryDatedFix(t *testing.T) {
+	ctx := context.Background()
+	stubAdvisorySources(t, map[string]string{"GO-2025-0030": osvRecord("GO-2025-0030", "LOW")}, nil)
+	an := lookupAnalysis(2, gradeDate)
+	an.Vulns["stdlib"] = []scanner.Vulnerability{advisoryDatedFix()}
+	store := lookupStore(t)
+	if _, err := Grade(ctx, an, store, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if fx, ok, _ := store.GetFix(ctx, "stdlib", "go1.26.9"); ok {
+		t.Errorf("a version 2 analysis's fix date was stored: %+v", fx)
+	}
+}
+
+// The fix dates and the module status under StoreOwnLookupsOnly, at the level that writes them.
+func TestStoreOwnLookupsOnly_FixesAndModules(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/v1.2.0.info"):
+			_, _ = w.Write([]byte(`{"Version":"v1.2.0","Time":"2025-12-05T00:00:00Z"}`))
+		case strings.HasSuffix(r.URL.Path, ".mod"):
+			_, _ = w.Write([]byte("module github.com/example/dep\n\ngo 1.21\n"))
+		default:
+			http.NotFound(w, r) // v1.3.0 has no proxy date
+		}
+	}))
+	t.Cleanup(srv.Close)
+	opts := scanner.FixDateOptions{ProxyURL: srv.URL, Timeout: 5 * time.Second, Now: func() time.Time { return gradeDate }}
+	early, late := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, 12, 20, 0, 0, 0, 0, time.UTC)
+	vulns := func() map[string][]scanner.Vulnerability {
+		return map[string][]scanner.Vulnerability{lookupDep: {
+			{ID: "GO-1", FixedVersion: "v1.2.0", FixPublishedAt: &early}, // the proxy's date is later: module_proxy
+			{ID: "GO-2", FixedVersion: "v1.2.0", FixPublishedAt: &late},  // the advisory's date is later: advisory
+			{ID: "GO-3", FixedVersion: "v1.3.0", FixPublishedAt: &early}, // no proxy date: advisory
+		}}
+	}
+
+	own := facts.NewMemory()
+	fr := &factReader{store: own, date: gradeDate, analysed: gradeDate, ownOnly: true}
+	resolveFixes(ctx, fr, opts, map[string][]scanner.Vulnerability{lookupDep: vulns()[lookupDep][:1]})
+	if fx, ok, _ := own.GetFix(ctx, lookupDep, "v1.2.0"); !ok || fx.Source != scanner.FixDateModuleProxy {
+		t.Errorf("a proxy-dated fix must be stored: %+v", fx)
+	}
+	own = facts.NewMemory()
+	fr.store = own
+	v := vulns()
+	resolveFixes(ctx, fr, opts, map[string][]scanner.Vulnerability{lookupDep: v[lookupDep][1:]})
+	if v[lookupDep][1].FixDateSource != scanner.FixDateAdvisory || v[lookupDep][2].FixDateSource != scanner.FixDateAdvisory {
+		t.Fatalf("fix sources = %q %q", v[lookupDep][1].FixDateSource, v[lookupDep][2].FixDateSource)
+	}
+	for _, ver := range []string{"v1.2.0", "v1.3.0"} {
+		if fx, ok, _ := own.GetFix(ctx, lookupDep, ver); ok {
+			t.Errorf("a fix dated by the advisory was stored: %+v", fx)
+		}
+	}
+	// the same without the option stores them, as before
+	plain := facts.NewMemory()
+	resolveFixes(ctx, &factReader{store: plain, date: gradeDate, analysed: gradeDate}, opts, vulns())
+	if _, ok, _ := plain.GetFix(ctx, lookupDep, "v1.3.0"); !ok {
+		t.Error("without the option an advisory-dated fix is stored")
+	}
+
+	// the module status is the grade's own answer: still written
+	fr.putModule(ctx, lookupDep, "v1.0.0", &scanner.MaintenanceInfo{ArchivedCheck: scanner.ArchivedChecked})
+	if _, ok, _ := own.GetModule(ctx, lookupDep, "v1.0.0"); !ok {
+		t.Error("the module status was not written")
 	}
 }

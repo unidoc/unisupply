@@ -18,6 +18,8 @@ type factReader struct {
 	policy   facts.Policy
 	date     time.Time
 	analysed time.Time
+	// ownOnly writes only what the grade looked up itself (Options.StoreOwnLookupsOnly)
+	ownOnly bool
 }
 
 func (fr *factReader) active() bool { return fr != nil && fr.store != nil }
@@ -212,6 +214,10 @@ func resolveFixes(ctx context.Context, fr *factReader, opts scanner.FixDateOptio
 			v := &sub[j]
 			// a fix with no date, or whose go.mod could not be read, is asked for again next time
 			if v.FixReleasedAt == nil || v.FixDateSource == "" || (v.FixRequiresGo == "" && path != stdlibModule) {
+				continue
+			}
+			// a date that is the advisory's, not the proxy's, is the analysis's word
+			if fr.ownOnly && v.FixDateSource != scanner.FixDateModuleProxy {
 				continue
 			}
 			_ = fr.store.PutFix(ctx, &facts.Fix{Module: path, Version: v.FixedVersion, ReleasedAt: *v.FixReleasedAt, Source: v.FixDateSource, RequiresGo: v.FixRequiresGo, FetchedAt: fr.date})

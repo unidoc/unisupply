@@ -37,8 +37,8 @@ import (
 // date is the day the grade is for: it is the clock of every age in the result (months of inactivity, days since a fix) and
 // of the facts' freshness; zero means today, UTC. Of the options, Grade reads Timeout, GithubToken, NVDAPIKey,
 // RequireGithubToken, TrustIndexURL, TrustIndexAllowPrivate, StrictArchivedStatus, GradeStdlib, SelfVersion (the analysis's
-// own version when empty), ResponseHistory, GradeAdvisoryLookups and MaxAdvisoryLookups. Path, DirectOnly, ScanWorkflows,
-// ScanCI and CalledPass belong to the analysis, and Now is replaced by date.
+// own version when empty), ResponseHistory, GradeAdvisoryLookups, MaxAdvisoryLookups and StoreOwnLookupsOnly. Path,
+// DirectOnly, ScanWorkflows, ScanCI and CalledPass belong to the analysis, and Now is replaced by date.
 //
 // It fails (nil Result) only for an analysis it cannot read (nil, or of another schema), the token precondition and a
 // panic. A grade that cannot be completed is a Result whose Grade is Pending, and whose ScanStatus says why.
@@ -97,7 +97,8 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 		scanner.MarkCallPathChecked(vulns)
 	}
 	fixOpts := scanner.FixDateOptions{Timeout: timeout, Now: func() time.Time { return scanStart }}
-	fr := &factReader{store: f, date: date, analysed: an.AnalysedAt}
+	// An analysis made without the lookups has no word of its own on a fix date either: only the proxy's dates are written.
+	fr := &factReader{store: f, date: date, analysed: an.AnalysedAt, ownOnly: opts.StoreOwnLookupsOnly || an.lookupsSkipped()}
 	// Private modules are the customer's own code: their paths are in no request and no facts store call.
 	private := scanner.NewPrivateModules(opts.PrivatePatterns)
 	privSet, _ := privateModules(graph, private)
@@ -119,7 +120,7 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 	// The date each fix was released (from the module proxy), so a finding can say whether it is inside the response
 	// window. Best effort: a failed lookup leaves the advisory's own date, or none.
 	resolveFixes(ctx, fr, fixOpts, public)
-	if !stage.skipped {
+	if !stage.skipped && !opts.StoreOwnLookupsOnly {
 		fr.storeAdvisories(ctx, public, stored)
 	}
 

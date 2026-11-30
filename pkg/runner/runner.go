@@ -142,6 +142,12 @@ type Options struct {
 	// by a later grade. Zero or less means 200.
 	MaxAdvisoryLookups int
 
+	// StoreOwnLookupsOnly makes Grade (and Run) write to Facts only what the grade learned from a source itself: the answers
+	// of its advisory lookups, the fix dates that are the module proxy's (scanner.FixDateModuleProxy) and the module
+	// statuses. What the analysis says of an advisory, and a fix date that is the advisory's, are not written. The zero
+	// value writes them, as before.
+	StoreOwnLookupsOnly bool
+
 	// Now pins scanStart for deterministic scoring (all scanner age/activity
 	// classifications are computed against it). Defaults to
 	// time.Now().UTC().Truncate(24*time.Hour) if zero — the same
