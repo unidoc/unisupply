@@ -1,0 +1,793 @@
+package runner
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/unidoc/unisupply/pkg/facts"
+	"github.com/unidoc/unisupply/pkg/offline"
+	"github.com/unidoc/unisupply/pkg/parser"
+	"github.com/unidoc/unisupply/pkg/resolver"
+	"github.com/unidoc/unisupply/pkg/scanner"
+)
+
+const lookupDep = "github.com/example/dep"
+
+// advisoryHosts stands in for the advisory sources of a grade: OSV answers from records (an ID that is not there is a 404, an
+// ID in down a 503), CISA's catalog lists kev, FIRST gives every CVE asked an EPSS of 0.25, and GitHub answers the token
+// probe. Any other request fails. No test may make OSV leave a CVE unanswered: the enricher would then wait on NVD's pacing.
+type advisoryHosts struct {
+	mu   sync.Mutex
+	osv  map[string]int
+	epss []string // the CVEs FIRST was asked for
+
+	// set before the grade: kevDown makes CISA answer 503; delay holds OSV's answer for an ID (or until the request is
+	// cancelled); cacheDir, when set, is the one cache every grade of the test shares.
+	kevDown  bool
+	delay    map[string]time.Duration
+	cacheDir string
+}
+
+func (h *advisoryHosts) asked(id string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.osv[id]
+}
+
+func (h *advisoryHosts) total() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, c := range h.osv {
+		n += c
+	}
+	return n
+}
+
+// stubAdvisorySources installs advisoryHosts as the network and gives every grade an enricher and catalog client with a cache
+// of its own, so that only the facts store can spare a request.
+func stubAdvisorySources(t *testing.T, records map[string]string, down []string, kev ...string) *advisoryHosts {
+	t.Helper()
+	h := &advisoryHosts{osv: map[string]int{}}
+	prevT := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = prevT })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		reply := func(code int, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: r}, nil
+		}
+		switch r.URL.Host {
+		case "api.github.com":
+			if r.URL.Path == "/rate_limit" {
+				return reply(http.StatusOK, `{}`)
+			}
+		case "api.osv.dev":
+			id := strings.TrimPrefix(r.URL.Path, "/v1/vulns/")
+			h.mu.Lock()
+			h.osv[id]++
+			d := h.delay[id]
+			h.mu.Unlock()
+			if d > 0 {
+				select {
+				case <-time.After(d):
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			}
+			if slices.Contains(down, id) {
+				return reply(http.StatusServiceUnavailable, "")
+			}
+			if body, ok := records[id]; ok {
+				return reply(http.StatusOK, body)
+			}
+			return reply(http.StatusNotFound, `{"code":5,"message":"Bug not found"}`)
+		case "www.cisa.gov":
+			if h.kevDown {
+				return reply(http.StatusServiceUnavailable, "")
+			}
+			var entries []string
+			for _, c := range kev {
+				entries = append(entries, fmt.Sprintf(`{"cveID":%q,"dateAdded":"2025-12-01"}`, c))
+			}
+			return reply(http.StatusOK, `{"catalogVersion":"t","vulnerabilities":[`+strings.Join(entries, ",")+`]}`)
+		case "api.first.org":
+			var data []string
+			cves := strings.Split(r.URL.Query().Get("cve"), ",")
+			h.mu.Lock()
+			h.epss = append(h.epss, cves...)
+			h.mu.Unlock()
+			for _, c := range cves {
+				data = append(data, fmt.Sprintf(`{"cve":%q,"epss":"0.25","percentile":"0.5","date":"2026-01-01"}`, c))
+			}
+			return reply(http.StatusOK, `{"data":[`+strings.Join(data, ",")+`]}`)
+		}
+		return nil, fmt.Errorf("no network in this test: %s", r.URL)
+	})
+	prevS := newAdvisorySources
+	t.Cleanup(func() { newAdvisorySources = prevS })
+	newAdvisorySources = func(token, key string) (*scanner.VulnEnricher, *scanner.ThreatIntelClient) {
+		dir := h.cacheDir
+		if dir == "" {
+			dir = t.TempDir()
+		}
+		return scanner.NewVulnEnricher(scanner.VulnEnricherOptions{GitHubToken: token, NVDAPIKey: key, CacheDir: dir}),
+			scanner.NewThreatIntelClient(scanner.ThreatIntelOptions{CacheDir: dir})
+	}
+	return h
+}
+
+// osvRecord is OSV's record of id with a severity ("" for none) and aliases.
+func osvRecord(id, severity string, aliases ...string) string {
+	q := make([]string, len(aliases))
+	for i, a := range aliases {
+		q[i] = fmt.Sprintf("%q", a)
+	}
+	ds := ""
+	if severity != "" {
+		ds = fmt.Sprintf(`,"database_specific":{"severity":%q}`, severity)
+	}
+	return fmt.Sprintf(`{"id":%q,"aliases":[%s],"published":"2025-11-01T00:00:00Z"%s}`, id, strings.Join(q, ","), ds)
+}
+
+// lookupAnalysis is a stored analysis made by hand: one public dependency with the given findings, of schema version 1 (made
+// with the lookups) or 2 (made without them).
+func lookupAnalysis(schema int, analysed time.Time, vulns ...scanner.Vulnerability) *Analysis {
+	an := &Analysis{
+		SchemaVersion: schema, AnalysedAt: analysed,
+		GoMod: &parser.GoMod{ModulePath: "github.com/example/app", GoVersion: "1.25"},
+		Graph: &resolver.Graph{Root: "github.com/example/app", Dependencies: map[string]*resolver.Dependency{
+			lookupDep: {Module: parser.Module{Path: lookupDep, Version: "v1.0.0"}, Direct: true, UsedBy: []string{"github.com/example/app"}},
+		}},
+		Integrity: &scanner.IntegrityReport{}, VulnScan: VulnScanOutcome{Scanned: true},
+		Vulns: map[string][]scanner.Vulnerability{lookupDep: vulns},
+	}
+	if schema == analysisSchemaSkippedLookups {
+		an.AdvisoryLookups = AdvisoryLookupsSkipped
+	}
+	return an
+}
+
+// lookupStore is a memory store that has the dependency's status, so the grade looks up nothing but advisories.
+func lookupStore(t *testing.T) *facts.Memory {
+	t.Helper()
+	m := facts.NewMemory()
+	_ = m.PutModule(context.Background(), &facts.Module{Path: lookupDep, Version: "v1.0.0", FetchedAt: gradeDate,
+		Info: scanner.MaintenanceInfo{ArchivedCheck: scanner.ArchivedChecked, LastRelease: gradeDate.AddDate(0, -2, 0), LatestVersion: "v1.0.0"}})
+	return m
+}
+
+// gradedVuln is the finding with the given ID as the grade saw it.
+func gradedVuln(t *testing.T, res *Result, id string) scanner.Vulnerability {
+	t.Helper()
+	for _, d := range res.ProjectScore.Dependencies {
+		for _, v := range d.Vulns {
+			if v.ID == id {
+				return v
+			}
+		}
+	}
+	t.Fatalf("no finding %s", id)
+	return scanner.Vulnerability{}
+}
+
+// unknownInGrade is true when the grade has the advisory's severity as unknown: Pending on it.
+func unknownInGrade(res *Result, id string) bool {
+	p := res.Grade.Pending
+	return p != nil && p.Check == "severity_lookup" && strings.Contains(p.Reason, id)
+}
+
+func failedLookup(id string) scanner.Vulnerability {
+	return scanner.Vulnerability{ID: id, Severity: "UNKNOWN", SeveritySource: "none", Reachability: "called", EnrichmentAttempted: true, EnrichmentFailed: true}
+}
+
+// Grade reads an analysis made with the lookups (version 1) and one made without them (version 2), and refuses any other.
+func TestGrade_ReadsSchemaVersions1And2(t *testing.T) {
+	stubAdvisorySources(t, nil, nil)
+	for _, v := range []int{AnalysisSchemaVersion, analysisSchemaSkippedLookups} {
+		if _, err := Grade(context.Background(), lookupAnalysis(v, gradeDate), lookupStore(t), gradeDate, Options{Timeout: time.Second}); err != nil {
+			t.Errorf("schema %d: %v", v, err)
+		}
+	}
+	_, err := Grade(context.Background(), lookupAnalysis(3, gradeDate), nil, gradeDate, Options{})
+	if err == nil || !strings.Contains(err.Error(), "schema version 3") || !strings.Contains(err.Error(), "reads 1 and 2") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// Which value a finding gets, one case a row of the table in docs/grading.md: the analysis's, a fresh fact's, or the grade's
+// own lookup's (OSV says LOW).
+func TestGrade_AdvisoryLookupTable(t *testing.T) {
+	const id = "GO-2025-0001"
+	known := scanner.Vulnerability{ID: id, Severity: "HIGH", SeveritySource: "osv", Reachability: "called", EnrichmentAttempted: true}
+	newer, older := gradeDate, gradeDate.Add(-2*time.Hour) // the analysis is made an hour before the grade's date
+	cases := []struct {
+		name     string
+		schema   int
+		finding  scanner.Vulnerability
+		factAt   time.Time // zero: no fact
+		again    bool
+		want     string
+		lookedUp bool
+	}{
+		{"v1 known, newer fact", 1, known, newer, true, "CRITICAL", false},
+		{"v1 known, older fact", 1, known, older, true, "HIGH", false},
+		{"v1 known, no fact", 1, known, time.Time{}, true, "HIGH", false},
+		{"v1 failed, newer fact", 1, failedLookup(id), newer, true, "CRITICAL", false},
+		{"v1 failed, older fact", 1, failedLookup(id), older, true, "LOW", true},
+		{"v1 failed, no fact", 1, failedLookup(id), time.Time{}, true, "LOW", true},
+		{"v1 failed, no fact, without the option", 1, failedLookup(id), time.Time{}, false, "UNKNOWN", false},
+		{"v2, newer fact", 2, scanner.Vulnerability{ID: id, Reachability: "called"}, newer, false, "CRITICAL", false},
+		{"v2, older fact", 2, scanner.Vulnerability{ID: id, Reachability: "called"}, older, false, "CRITICAL", false},
+		{"v2, no fact", 2, scanner.Vulnerability{ID: id, Reachability: "called"}, time.Time{}, false, "LOW", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW")}, nil)
+			store := lookupStore(t)
+			if !c.factAt.IsZero() {
+				_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: id, Severity: "CRITICAL", SeveritySource: "nvd", KEVChecked: true, FetchedAt: c.factAt})
+			}
+			an := lookupAnalysis(c.schema, gradeDate.Add(-time.Hour), c.finding)
+			res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: c.again})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := gradedVuln(t, res, id).Severity; got != c.want {
+				t.Errorf("severity = %q, want %q", got, c.want)
+			}
+			if got := h.asked(id) > 0; got != c.lookedUp {
+				t.Errorf("looked up = %v, want %v", got, c.lookedUp)
+			}
+			if c.lookedUp {
+				a, ok, _ := store.GetAdvisory(context.Background(), id)
+				if !ok || a.Severity != "LOW" || a.SeveritySource != "osv" || !a.FetchedAt.After(gradeDate) {
+					t.Errorf("stored = %+v (an answer is stored, stamped with the wall clock)", a)
+				}
+			}
+		})
+	}
+}
+
+// What is stored under an ID comes from OSV's record of it, not from the analysis: a foreign alias in the analysis changes
+// neither the stored aliases nor the known-exploited status. The catalog's staleness is the grade's own load, not the analysis's.
+func TestGrade_LookupAliasesComeFromOSV(t *testing.T) {
+	const id = "GO-2025-0002"
+	stubAdvisorySources(t, map[string]string{id: osvRecord(id, "HIGH", "CVE-2025-1111")}, nil, "CVE-2099-9999")
+	store := lookupStore(t)
+	stale := gradeDate.AddDate(0, 0, -10)
+	an := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: id, Aliases: []string{"CVE-2099-9999"}, Reachability: "called"})
+	an.Scan = &scanner.ScanInfo{Platform: "linux/amd64", KEVStaleSince: &stale}
+
+	res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ok, _ := store.GetAdvisory(context.Background(), id)
+	if !ok || !slices.Equal(a.Aliases, []string{"CVE-2025-1111"}) || !a.KEVChecked || a.InKEV {
+		t.Errorf("stored = %+v, want OSV's alias and checked, not listed", a)
+	}
+	v := gradedVuln(t, res, id)
+	if v.Severity != "HIGH" || !v.KEVChecked || v.InKEV || v.EPSSScore == nil || *v.EPSSScore != 0.25 {
+		t.Errorf("finding = %+v", v)
+	}
+	if !res.KEVStaleSince.IsZero() {
+		t.Errorf("KEV stale since %v: the grade loaded a fresh catalog", res.KEVStaleSince)
+	}
+}
+
+// A 404 on the advisory's own OSV record is a failed lookup: not stored, and the finding's severity is unknown. A record with
+// no severity, for an advisory with no CVE, is an answer: unscored, stored, and not looked up again while the fact is fresh. A
+// malformed ID makes no request and is not stored.
+func TestGrade_OSV404FailsUnscoredIsStoredMalformedIsNotAsked(t *testing.T) {
+	h := stubAdvisorySources(t, map[string]string{"GO-2025-0405": osvRecord("GO-2025-0405", "")}, nil)
+	store := &spyStore{Store: lookupStore(t)}
+	an := lookupAnalysis(2, gradeDate,
+		scanner.Vulnerability{ID: "GO-2025-0404", Reachability: "called"},
+		scanner.Vulnerability{ID: "GO-2025-0405", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025 bad", Reachability: "required"})
+
+	res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, "GO-2025-0404"); !v.EnrichmentFailed || !unknownInGrade(res, "GO-2025-0404") {
+		t.Errorf("404 finding = %+v, pending %+v", v, res.Grade.Pending)
+	}
+	if a, ok, _ := store.GetAdvisory(context.Background(), "GO-2025-0404"); ok {
+		t.Errorf("a 404 was stored: %+v", a)
+	}
+	if v := gradedVuln(t, res, "GO-2025-0405"); v.SeveritySource != "unscored" || v.EnrichmentFailed {
+		t.Errorf("unscored finding = %+v", v)
+	}
+	if a, ok, _ := store.GetAdvisory(context.Background(), "GO-2025-0405"); !ok || a.SeveritySource != "unscored" || a.Severity != "" {
+		t.Errorf("stored = %+v", a)
+	}
+	if v := gradedVuln(t, res, "GO-2025 bad"); !v.EnrichmentFailed {
+		t.Errorf("malformed = %+v", v)
+	}
+	if slices.Contains(store.keys, "GetAdvisory GO-2025 bad") || slices.Contains(store.keys, "PutAdvisory GO-2025 bad") || h.asked("GO-2025 bad") != 0 {
+		t.Errorf("the malformed ID reached the store or OSV: %v", store.keys)
+	}
+
+	if _, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.asked("GO-2025-0405"); n != 1 {
+		t.Errorf("OSV asked %d times for an unscored advisory with a fresh fact, want once", n)
+	}
+}
+
+// With MaxAdvisoryLookups 2 and three advisories, two are looked up and stored and the third is unknown (here the letter
+// depends on it: Pending), and is not stored. A second grade with the same cap takes the first two from the store, which uses
+// no slot, and looks up only the third.
+func TestGrade_MaxAdvisoryLookups(t *testing.T) {
+	h := stubAdvisorySources(t, map[string]string{
+		"GO-2025-0001": osvRecord("GO-2025-0001", "LOW"),
+		"GO-2025-0002": osvRecord("GO-2025-0002", "LOW"),
+		"GO-2025-0003": osvRecord("GO-2025-0003", "LOW"),
+	}, nil)
+	store := lookupStore(t)
+	an := lookupAnalysis(2, gradeDate,
+		scanner.Vulnerability{ID: "GO-2025-0001", Reachability: "called"},
+		scanner.Vulnerability{ID: "GO-2025-0002", Reachability: "called"},
+		scanner.Vulnerability{ID: "GO-2025-0003", Reachability: "called"})
+	opts := Options{Timeout: time.Second, MaxAdvisoryLookups: 2}
+
+	res, err := Grade(context.Background(), an, store, gradeDate, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.asked("GO-2025-0001") != 1 || h.asked("GO-2025-0002") != 1 || h.asked("GO-2025-0003") != 0 {
+		t.Errorf("requests = %v", h.osv)
+	}
+	if v := gradedVuln(t, res, "GO-2025-0003"); !v.EnrichmentFailed {
+		t.Errorf("the advisory past the cap = %+v, want a failed lookup", v)
+	}
+	if _, ok, _ := store.GetAdvisory(context.Background(), "GO-2025-0003"); ok {
+		t.Error("an advisory past the cap was stored")
+	}
+	if res.Grade.Pending == nil || res.Grade.Pending.Check != "severity_lookup" || !strings.Contains(res.Grade.Pending.Reason, "GO-2025-0003") {
+		t.Errorf("pending = %+v", res.Grade.Pending)
+	}
+
+	res, err = Grade(context.Background(), an, store, gradeDate, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.asked("GO-2025-0001") != 1 || h.asked("GO-2025-0002") != 1 || h.asked("GO-2025-0003") != 1 {
+		t.Errorf("second grade: requests = %v, want only the third", h.osv)
+	}
+	if res.Grade.Pending != nil || res.Grade.Letter == "" {
+		t.Errorf("second grade: %+v", res.Grade.Pending)
+	}
+}
+
+// An analysis with more advisories than the cap converges: with five advisories and MaxAdvisoryLookups 2, each grade asks
+// only for advisories the store does not have yet, and after three grades all five are known.
+func TestGrade_MaxAdvisoryLookupsConverges(t *testing.T) {
+	records := map[string]string{}
+	var vulns []scanner.Vulnerability
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("GO-2025-01%02d", i)
+		records[id] = osvRecord(id, "LOW")
+		vulns = append(vulns, scanner.Vulnerability{ID: id, Reachability: "imported"})
+	}
+	h := stubAdvisorySources(t, records, nil)
+	store := lookupStore(t)
+	an := lookupAnalysis(2, gradeDate, vulns...)
+	opts := Options{Timeout: time.Second, MaxAdvisoryLookups: 2}
+	for grade, want := range []int{2, 4, 5} {
+		res, err := Grade(context.Background(), an, store, gradeDate, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		known := 0
+		for id := range records {
+			if h.asked(id) > 1 {
+				t.Errorf("grade %d asked again for %s", grade+1, id)
+			}
+			if !gradedVuln(t, res, id).EnrichmentFailed {
+				known++
+			}
+		}
+		if known != want || h.total() != want {
+			t.Errorf("grade %d: %d known after %d requests, want %d", grade+1, known, h.total(), want)
+		}
+	}
+}
+
+// Without a store (or one that keeps nothing) the enricher's cache carries the answers: an answer from it made no request and
+// takes no slot, so the same five advisories converge in three grades too.
+func TestGrade_MaxAdvisoryLookupsConvergesWithoutAStore(t *testing.T) {
+	records := map[string]string{}
+	var vulns []scanner.Vulnerability
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("GO-2025-02%02d", i)
+		records[id] = osvRecord(id, "LOW")
+		vulns = append(vulns, scanner.Vulnerability{ID: id, Reachability: "imported"})
+	}
+	h := stubAdvisorySources(t, records, nil)
+	h.cacheDir = t.TempDir()
+	an := lookupAnalysis(2, gradeDate, vulns...)
+	for grade, want := range []int{2, 4, 5} {
+		res, err := Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second, MaxAdvisoryLookups: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		known := 0
+		for id := range records {
+			if h.asked(id) > 1 {
+				t.Errorf("grade %d asked again for %s", grade+1, id)
+			}
+			if !gradedVuln(t, res, id).EnrichmentFailed {
+				known++
+			}
+		}
+		if known != want || h.total() != want {
+			t.Errorf("grade %d: %d known after %d requests, want %d", grade+1, known, h.total(), want)
+		}
+	}
+}
+
+// EPSS, which the grade does not read, is asked for at most the first MaxAdvisoryLookups CVEs.
+func TestGrade_EPSSIsCapped(t *testing.T) {
+	h := stubAdvisorySources(t, map[string]string{
+		"GO-2025-0031": osvRecord("GO-2025-0031", "LOW", "CVE-2025-0031"),
+		"GO-2025-0032": osvRecord("GO-2025-0032", "LOW", "CVE-2025-0032"),
+	}, nil)
+	store := lookupStore(t)
+	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: "GO-2025-0033", Aliases: []string{"CVE-2025-0033"}, Severity: "LOW",
+		SeveritySource: "osv", KEVChecked: true, FetchedAt: gradeDate})
+	an := lookupAnalysis(2, gradeDate,
+		scanner.Vulnerability{ID: "GO-2025-0031", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025-0032", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025-0033", Reachability: "imported"})
+	if _, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second, MaxAdvisoryLookups: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(h.epss, []string{"CVE-2025-0031", "CVE-2025-0032"}) {
+		t.Errorf("EPSS asked for %v, want the first two CVEs", h.epss)
+	}
+}
+
+// A finding of a version 2 analysis that arrives with a severity is looked up, and the analysis's severity is not used, with or
+// without a facts store. Offline nothing is asked and the severity is unknown.
+func TestGrade_SkippedAnalysisIsAlwaysLookedUp(t *testing.T) {
+	const id = "GO-2025-0005"
+	h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW")}, nil)
+	an := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: id, Severity: "CRITICAL", SeveritySource: "osv", Reachability: "called", KEVChecked: true, InKEV: true})
+	res, err := Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); v.Severity != "LOW" || v.InKEV || h.asked(id) != 1 {
+		t.Errorf("finding = %+v after %d requests", v, h.asked(id))
+	}
+
+	offline.Enable()
+	t.Cleanup(offline.Disable)
+	res, err = Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); !v.EnrichmentFailed || v.Severity != "UNKNOWN" || h.asked(id) != 1 {
+		t.Errorf("offline: finding = %+v after %d requests", v, h.asked(id))
+	}
+	// offline, a fresh fact still answers: only the request is skipped
+	store := lookupStore(t)
+	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: id, Severity: "HIGH", SeveritySource: "osv", FetchedAt: gradeDate})
+	res, err = Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); v.Severity != "HIGH" || v.EnrichmentFailed || h.asked(id) != 1 {
+		t.Errorf("offline with a fact: finding = %+v after %d requests", v, h.asked(id))
+	}
+}
+
+// An analysis whose analysed_at is a day ahead of the grading host's clock still gets the looked-up severity: the stage sets it
+// from its own answer, not through the "newer than the analysis" rule.
+func TestGrade_AnalysisAheadOfTheClockGetsTheLookedUpSeverity(t *testing.T) {
+	const id = "GO-2025-0006"
+	stubAdvisorySources(t, map[string]string{id: osvRecord(id, "HIGH")}, nil)
+	store := lookupStore(t)
+	an := lookupAnalysis(1, time.Now().Add(24*time.Hour), failedLookup(id))
+	res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); v.Severity != "HIGH" || v.EnrichmentFailed {
+		t.Errorf("finding = %+v", v)
+	}
+}
+
+// A finding of a private module in a version 2 analysis is in no request, and its severity is never the analysis's: it is a
+// failed lookup (Pending when it could change the letter, else listed).
+func TestGrade_SkippedAnalysisPrivateFindingIsUnknown(t *testing.T) {
+	t.Setenv("GOPRIVATE", "")
+	t.Setenv("GONOPROXY", "")
+	h := stubAdvisorySources(t, nil, nil)
+	const secret = "acme.example/secret"
+	an := lookupAnalysis(2, gradeDate)
+	an.Graph.Dependencies[secret] = &resolver.Dependency{Module: parser.Module{Path: secret, Version: "v1.0.0"}, Direct: true, UsedBy: []string{"github.com/example/app"}}
+	an.Vulns[secret] = []scanner.Vulnerability{{ID: "GO-2025-0013", Severity: "LOW", SeveritySource: "osv", Reachability: "imported"}}
+	res, err := Grade(context.Background(), an, lookupStore(t), gradeDate, Options{Timeout: time.Second, PrivatePatterns: []string{"acme.example"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, "GO-2025-0013"); !v.EnrichmentFailed || v.Severity != "UNKNOWN" || h.total() != 0 {
+		t.Errorf("private finding = %+v after %d requests", v, h.total())
+	}
+}
+
+// A failed lookup takes no cap slot when no request was made: a failure already in the enricher's cache, and a malformed ID.
+// Advisories that keep failing, which sort first, cannot starve the others.
+func TestGrade_CachedFailuresAndMalformedIDsTakeNoSlot(t *testing.T) {
+	h := stubAdvisorySources(t, map[string]string{"GO-2025-0003": osvRecord("GO-2025-0003", "LOW")}, []string{"GO-2025-0001", "GO-2025-0002"})
+	h.cacheDir = t.TempDir()
+	first := lookupAnalysis(2, gradeDate,
+		scanner.Vulnerability{ID: "GO-2025-0001", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025-0002", Reachability: "imported"})
+	if _, err := Grade(context.Background(), first, nil, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	an := lookupAnalysis(2, gradeDate,
+		scanner.Vulnerability{ID: "GO-2025 bad", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025-0001", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025-0002", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025-0003", Reachability: "imported"})
+	res, err := Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second, MaxAdvisoryLookups: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.asked("GO-2025-0001") != 1 || h.asked("GO-2025-0002") != 1 || h.asked("GO-2025-0003") != 1 {
+		t.Errorf("requests = %v, want the cached failures not asked again and the third asked", h.osv)
+	}
+	if v := gradedVuln(t, res, "GO-2025-0003"); v.Severity != "LOW" {
+		t.Errorf("the third = %+v, want looked up within a cap of 1", v)
+	}
+	if v := gradedVuln(t, res, "GO-2025-0001"); !v.EnrichmentFailed {
+		t.Errorf("a cached failure = %+v", v)
+	}
+}
+
+// For a version 2 analysis the finding's aliases are OSV's (or the fact's), not the analysis's: a CVE alias the analysis adds
+// does not make its known-exploited status count as unchecked, and one it drops still does, when the catalog cannot be read.
+func TestGrade_SkippedAnalysisAliasesDecideTheKEVCheck(t *testing.T) {
+	h := stubAdvisorySources(t, map[string]string{
+		"GO-2025-0015": osvRecord("GO-2025-0015", "LOW"),
+		"GO-2025-0016": osvRecord("GO-2025-0016", "LOW", "CVE-2025-0016"),
+	}, nil)
+	h.kevDown = true
+
+	added := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: "GO-2025-0015", Aliases: []string{"CVE-2099-0001"}, Reachability: "called"})
+	res, err := Grade(context.Background(), added, lookupStore(t), gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Grade.Pending != nil || res.Grade.Letter == "" || len(gradedVuln(t, res, "GO-2025-0015").Aliases) != 0 {
+		t.Errorf("an alias the analysis added: pending %+v, finding %+v", res.Grade.Pending, gradedVuln(t, res, "GO-2025-0015"))
+	}
+
+	dropped := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: "GO-2025-0016", Reachability: "called"})
+	res, err = Grade(context.Background(), dropped, lookupStore(t), gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Grade.Pending == nil || res.Grade.Pending.Check != "known_exploited" {
+		t.Errorf("an alias the analysis dropped: pending %+v, finding %+v", res.Grade.Pending, gradedVuln(t, res, "GO-2025-0016"))
+	}
+}
+
+// A version 2 finding takes its known-exploited status, and its aliases, from a fresh fact without a lookup.
+func TestGrade_SkippedAnalysisKEVFromAFact(t *testing.T) {
+	const id = "GO-2025-0017"
+	h := stubAdvisorySources(t, nil, nil)
+	store := lookupStore(t)
+	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: id, Aliases: []string{"CVE-2025-0017"}, Severity: "MEDIUM", SeveritySource: "osv",
+		KEVChecked: true, InKEV: true, KEVDateAdded: "2025-12-01", FetchedAt: gradeDate})
+	an := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: id, Reachability: "called"})
+	res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := gradedVuln(t, res, id)
+	if !v.InKEV || !v.KEVChecked || v.Severity != "MEDIUM" || !slices.Equal(v.Aliases, []string{"CVE-2025-0017"}) || h.asked(id) != 0 {
+		t.Errorf("finding = %+v after %d requests", v, h.asked(id))
+	}
+	if res.Grade.Letter != "F" {
+		t.Errorf("a called known-exploited finding is F: %q %+v", res.Grade.Letter, res.Grade.Pending)
+	}
+
+	// a fact whose KEV status could not be checked (a catalog outage) but that names the CVE: the catalog answers, no lookup
+	// It takes no slot: with a cap of 1, the next advisory, which needs a lookup, still gets it. The fact is not stamped again.
+	const unchecked, next = "GO-2025-0018", "GO-2025-0019"
+	h2 := stubAdvisorySources(t, map[string]string{next: osvRecord(next, "LOW")}, nil, "CVE-2025-0018")
+	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: unchecked, Aliases: []string{"CVE-2025-0018"}, Severity: "LOW",
+		SeveritySource: "osv", FetchedAt: gradeDate})
+	two := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: unchecked, Reachability: "imported"}, scanner.Vulnerability{ID: next, Reachability: "imported"})
+	res, err = Grade(context.Background(), two, store, gradeDate, Options{Timeout: time.Second, MaxAdvisoryLookups: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, unchecked); !v.KEVChecked || !v.InKEV || v.Severity != "LOW" || h2.asked(unchecked) != 0 {
+		t.Errorf("KEV by the fact's CVE: finding = %+v after %d requests", v, h2.asked(unchecked))
+	}
+	if v := gradedVuln(t, res, next); v.Severity != "LOW" || h2.asked(next) != 1 {
+		t.Errorf("the advisory that needed the slot = %+v after %d requests", v, h2.asked(next))
+	}
+	if a, _, _ := store.GetAdvisory(context.Background(), unchecked); !a.FetchedAt.Equal(gradeDate) || a.KEVChecked {
+		t.Errorf("the fact was written again: %+v", a)
+	}
+}
+
+// For a version 2 analysis the catalog's staleness is that of the grade's own load, in the zero-dependency branch (the standard
+// library graded) and in the main one; the analysis's own date is not used.
+func TestGrade_SkippedAnalysisKEVStalenessIsTheGrades(t *testing.T) {
+	h := stubAdvisorySources(t, map[string]string{"GO-2025-0020": osvRecord("GO-2025-0020", "HIGH", "CVE-2025-0020")}, nil)
+	h.cacheDir, h.kevDown = t.TempDir(), true
+	fetched := time.Now().Add(-5 * 24 * time.Hour).UTC().Truncate(time.Second)
+	cat := fmt.Sprintf(`{"version":1,"fetched_at":%q,"entries":{"CVE-2025-0020":{"cveID":"CVE-2025-0020","dateAdded":"2025-12-01"}}}`, fetched.Format(time.RFC3339))
+	if err := os.MkdirAll(filepath.Join(h.cacheDir, "kev"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.cacheDir, "kev", "catalog.json"), []byte(cat), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	theirs := gradeDate.AddDate(0, 0, -20)
+
+	stdlibOnly := lookupAnalysis(2, gradeDate)
+	stdlibOnly.Graph.Dependencies = map[string]*resolver.Dependency{}
+	stdlibOnly.Vulns = map[string][]scanner.Vulnerability{"stdlib": {{ID: "GO-2025-0020", Reachability: "called", FixedVersion: "go1.26.9"}}}
+	stdlibOnly.Scan = &scanner.ScanInfo{Platform: "linux/amd64", KEVStaleSince: &theirs}
+	res, err := Grade(context.Background(), stdlibOnly, nil, gradeDate, Options{Timeout: time.Second, GradeStdlib: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.StdlibVulns) != 1 || res.StdlibVulns[0].Severity != "HIGH" || !res.StdlibVulns[0].InKEV || res.StdlibVulns[0].KEVCatalogStaleSince == nil {
+		t.Errorf("stdlib finding = %+v", res.StdlibVulns)
+	}
+	if !res.KEVStaleSince.Equal(fetched) {
+		t.Errorf("zero-dependency KEVStaleSince = %v, want the grade's own copy from %v", res.KEVStaleSince, fetched)
+	}
+	// the grade itself says the copy's date, not the analysis's
+	notes := strings.Join(res.Grade.Notes, "\n")
+	if !strings.Contains(notes, fetched.Format("2006-01-02")) || strings.Contains(notes, theirs.Format("2006-01-02")) {
+		t.Errorf("zero-dependency notes = %q", notes)
+	}
+
+	withDep := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: "GO-2025-0020", Reachability: "imported"})
+	withDep.Scan = &scanner.ScanInfo{Platform: "linux/amd64", KEVStaleSince: &theirs}
+	res, err = Grade(context.Background(), withDep, lookupStore(t), gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.KEVStaleSince.Equal(fetched) || !gradedVuln(t, res, "GO-2025-0020").InKEV {
+		t.Errorf("main branch KEVStaleSince = %v, finding %+v", res.KEVStaleSince, gradedVuln(t, res, "GO-2025-0020"))
+	}
+	if notes := strings.Join(res.Grade.Notes, "\n"); !strings.Contains(notes, fetched.Format("2006-01-02")) || strings.Contains(notes, theirs.Format("2006-01-02")) {
+		t.Errorf("main branch notes = %q", notes)
+	}
+}
+
+// With a caller's deadline shorter than the stage's 5 minutes, the stage takes at most half the time left: it stops, the
+// advisories not yet asked are failed lookups without a request, and the grade still completes.
+func TestGrade_StageStopsAtHalfTheCallersTime(t *testing.T) {
+	h := stubAdvisorySources(t, map[string]string{
+		"GO-2025-0021": osvRecord("GO-2025-0021", "LOW"),
+		"GO-2025-0022": osvRecord("GO-2025-0022", "LOW"),
+	}, nil)
+	h.delay = map[string]time.Duration{"GO-2025-0021": time.Minute}
+	an := lookupAnalysis(2, gradeDate,
+		scanner.Vulnerability{ID: "GO-2025-0021", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025-0022", Reachability: "imported"},
+		scanner.Vulnerability{ID: "GO-2025-0023", Reachability: "imported"})
+	// a store that, like one over the network, fails a read whose context is done: the fact of GO-2025-0023 is read after the
+	// stage's deadline, with the caller's context, which is still alive
+	store := ctxStore{lookupStore(t)}
+	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: "GO-2025-0023", Severity: "HIGH", SeveritySource: "osv", KEVChecked: true, FetchedAt: gradeDate})
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	start := time.Now()
+	res, err := Grade(ctx, an, store, gradeDate, Options{Timeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 3500*time.Millisecond {
+		t.Errorf("the grade took %v: the stage did not stop at half the caller's 4 s", took)
+	}
+	if h.asked("GO-2025-0022") != 0 {
+		t.Error("an advisory was asked after the stage's deadline")
+	}
+	for _, id := range []string{"GO-2025-0021", "GO-2025-0022"} {
+		if v := gradedVuln(t, res, id); !v.EnrichmentFailed {
+			t.Errorf("%s = %+v, want unknown", id, v)
+		}
+	}
+	if v := gradedVuln(t, res, "GO-2025-0023"); v.Severity != "HIGH" || v.EnrichmentFailed {
+		t.Errorf("the fact read after the stage's deadline = %+v", v)
+	}
+}
+
+// ctxStore is a store whose advisory reads fail once their context is done, as a store over the network does.
+type ctxStore struct{ facts.Store }
+
+func (s ctxStore) GetAdvisory(ctx context.Context, id string) (*facts.Advisory, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return s.Store.GetAdvisory(ctx, id)
+}
+
+// An answer in the enricher's cache needs no slot, so it is taken past the cap: with a cap of 2 and no store, two uncached
+// advisories that sort first take the slots, and two cached ones are answered in the same grade.
+func TestGrade_CachedAnswersArePastTheCap(t *testing.T) {
+	records := map[string]string{}
+	for _, id := range []string{"GO-2025-0041", "GO-2025-0042", "GO-2025-0043", "GO-2025-0044"} {
+		records[id] = osvRecord(id, "LOW")
+	}
+	h := stubAdvisorySources(t, records, nil)
+	h.cacheDir = t.TempDir()
+	warm := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: "GO-2025-0043", Reachability: "imported"}, scanner.Vulnerability{ID: "GO-2025-0044", Reachability: "imported"})
+	if _, err := Grade(context.Background(), warm, nil, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	var vulns []scanner.Vulnerability
+	for _, id := range []string{"GO-2025-0041", "GO-2025-0042", "GO-2025-0043", "GO-2025-0044"} {
+		vulns = append(vulns, scanner.Vulnerability{ID: id, Reachability: "imported"})
+	}
+	res, err := Grade(context.Background(), lookupAnalysis(2, gradeDate, vulns...), nil, gradeDate, Options{Timeout: time.Second, MaxAdvisoryLookups: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range records {
+		if v := gradedVuln(t, res, id); v.Severity != "LOW" || h.asked(id) != 1 {
+			t.Errorf("%s = %+v after %d requests", id, v, h.asked(id))
+		}
+	}
+}
+
+// A version 1 finding with a known severity whose known-exploited status was not checked is looked up for its KEV status. The
+// finding keeps the analysis's severity (the table's "severity known, no fresh fact" row), with or without a store; the answer
+// is stored whole, so a later grade reads it as a fact newer than the analysis.
+func TestGrade_KEVOnlyLookupOfAVersion1Finding(t *testing.T) {
+	const id = "GO-2025-0014"
+	stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW", "CVE-2025-0014")}, nil, "CVE-2025-0014")
+	store := lookupStore(t)
+	an := lookupAnalysis(1, gradeDate.Add(-time.Hour), scanner.Vulnerability{ID: id, Aliases: []string{"CVE-2025-0014"}, Severity: "HIGH",
+		SeveritySource: "osv", Reachability: "called", EnrichmentAttempted: true})
+	res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); !v.KEVChecked || !v.InKEV || v.Severity != "HIGH" {
+		t.Errorf("finding = %+v", v)
+	}
+	if a, ok, _ := store.GetAdvisory(context.Background(), id); !ok || !a.KEVChecked || !a.InKEV || a.Severity != "LOW" {
+		t.Errorf("stored = %+v", a)
+	}
+	// without a store, the same
+	res, err = Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); !v.InKEV || v.Severity != "HIGH" {
+		t.Errorf("without a store: %+v", v)
+	}
+	// without the option nothing is looked up: the analysis's severity, KEV unchecked
+	res, err = Grade(context.Background(), an, lookupStore(t), gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); v.KEVChecked || v.Severity != "HIGH" {
+		t.Errorf("without the option: %+v", v)
+	}
+}

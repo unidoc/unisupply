@@ -133,6 +133,15 @@ type Options struct {
 	// grade's own.
 	SkipAdvisoryLookups bool
 
+	// GradeAdvisoryLookups makes Grade (and Run) look up again the severities and known-exploited statuses that an analysis
+	// made with the lookups failed to get. An analysis made without them (SkipAdvisoryLookups) is always looked up. Each
+	// answer is written to Facts, stamped with the time it was looked up.
+	GradeAdvisoryLookups bool
+
+	// MaxAdvisoryLookups is the number of distinct advisories one grade may look up; the rest are failed lookups, looked up
+	// by a later grade. Zero means 200.
+	MaxAdvisoryLookups int
+
 	// Now pins scanStart for deterministic scoring (all scanner age/activity
 	// classifications are computed against it). Defaults to
 	// time.Now().UTC().Truncate(24*time.Hour) if zero — the same

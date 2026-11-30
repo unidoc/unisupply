@@ -196,6 +196,12 @@ func (a *Analysis) Status() scanner.ScanStatus {
 	return scanner.ScanStatusOf(in)
 }
 
+// lookupsSkipped is true for an analysis made without the advisory lookups. Either mark is enough, so an analysis that has
+// one and not the other is never graded on severities it was not given.
+func (a *Analysis) lookupsSkipped() bool {
+	return a.SchemaVersion == analysisSchemaSkippedLookups || a.AdvisoryLookups == AdvisoryLookupsSkipped
+}
+
 // analysisState is what Run carries from the analysis to the grade in the same process, so it does not look up again what
 // it just learned: the outcome of the GitHub token probe, the scan's real error, and the scan date.
 type analysisState struct {
