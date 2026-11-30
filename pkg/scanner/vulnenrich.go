@@ -35,8 +35,10 @@ const (
 	// currentCacheVersion must be incremented when the on-disk shape changes
 	// in a backward-incompatible way. Entries with a different version are
 	// treated as cache misses, providing a one-time self-healing invalidation.
-	// Version 2 keeps the aliases of the advisory's own OSV record in each entry.
-	currentCacheVersion = 2
+	currentCacheVersion = 1
+
+	// idCacheVersion is the same for the entries of lookups by ID, which have their own files.
+	idCacheVersion = 1
 
 	// maxRecordAliases caps the aliases kept from one OSV record. A Go advisory lists a handful; the cap only bounds what a
 	// malformed record can make the cache and a facts store keep.
@@ -946,6 +948,10 @@ func (e *VulnEnricher) ensureCacheDir() error {
 // (nil, false) on any miss or error, including a version mismatch — which acts
 // as a one-time self-healing invalidation when the on-disk shape changes.
 func (e *VulnEnricher) loadCache(id string, byID bool) (*enrichResult, bool) {
+	version := currentCacheVersion
+	if byID {
+		version = idCacheVersion
+	}
 	path := e.cacheFilePath(id, byID)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -957,7 +963,7 @@ func (e *VulnEnricher) loadCache(id string, byID bool) (*enrichResult, bool) {
 		return nil, false
 	}
 
-	if entry.Version != currentCacheVersion {
+	if entry.Version != version {
 		return nil, false
 	}
 
@@ -982,12 +988,16 @@ func (e *VulnEnricher) loadCache(id string, byID bool) (*enrichResult, bool) {
 // saveCache persists an enrichResult to disk with mode 0600. It writes a temporary file in the cache directory and renames
 // it, so a reader never sees a partial entry.
 func (e *VulnEnricher) saveCache(id string, result *enrichResult, byID bool) {
+	version := currentCacheVersion
+	if byID {
+		version = idCacheVersion
+	}
 	if err := e.ensureCacheDir(); err != nil {
 		return
 	}
 
 	entry := vulnCacheEntry{
-		Version:   currentCacheVersion,
+		Version:   version,
 		FetchedAt: e.now(),
 		Result:    result,
 	}
@@ -1014,6 +1024,7 @@ func (e *VulnEnricher) saveCache(id string, result *enrichResult, byID bool) {
 		_ = os.Remove(tmp.Name())
 		return
 	}
+	// A crash between the write and the rename leaves a tmp-* file behind, which is accepted.
 	if err := os.Rename(tmp.Name(), e.cacheFilePath(id, byID)); err != nil {
 		_ = os.Remove(tmp.Name())
 	}

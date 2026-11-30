@@ -177,14 +177,14 @@ func TestCachedAdvisory(t *testing.T) {
 	}
 }
 
-// An entry written before the cache kept the aliases (version 1) is a miss.
+// An entry of a lookup by ID with a version other than idCacheVersion is a miss.
 func TestLookupAdvisory_OldCacheEntryIsAMiss(t *testing.T) {
 	rt, asked := osvRecords(t, map[string]string{
 		"GO-2026-0004": `{"id":"GO-2026-0004","aliases":["CVE-2026-4444"],"database_specific":{"severity":"LOW"}}`,
 	}, http.StatusOK)
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	e := newEnricherWithTransport(t, rt, "", func() time.Time { return now })
-	old := `{"version":1,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv"}}`
+	old := `{"version":99,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv"}}`
 	if err := os.WriteFile(filepath.Join(e.cacheDir, "id-GO-2026-0004.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
