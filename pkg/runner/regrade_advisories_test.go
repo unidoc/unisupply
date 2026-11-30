@@ -962,3 +962,28 @@ func TestStageTimeout(t *testing.T) {
 		t.Errorf("an hour left: %v", d)
 	}
 }
+
+// A lookup that fails on a finding whose severity cannot change the letter (another finding already makes it F) leaves the
+// letter, and the row lists the advisory in severity_unknown. The failure is not stored.
+func TestGrade_FailedLookupThatCannotChangeTheLetterIsListed(t *testing.T) {
+	stubAdvisorySources(t, map[string]string{"GO-2025-0007": osvRecord("GO-2025-0007", "CRITICAL")}, []string{"GO-2025-0008"})
+	store := lookupStore(t)
+	an := lookupAnalysis(2, gradeDate,
+		scanner.Vulnerability{ID: "GO-2025-0007", Reachability: "called"},
+		scanner.Vulnerability{ID: "GO-2025-0008", Reachability: "called"})
+	res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Grade.Pending != nil || res.Grade.Letter != "F" {
+		t.Fatalf("letter %q, pending %+v", res.Grade.Letter, res.Grade.Pending)
+	}
+	for _, r := range res.Grade.Rows {
+		if r.Module == lookupDep && !slices.Equal(r.SeverityUnknown, []string{"GO-2025-0008"}) {
+			t.Errorf("severity_unknown = %v", r.SeverityUnknown)
+		}
+	}
+	if _, ok, _ := store.GetAdvisory(context.Background(), "GO-2025-0008"); ok {
+		t.Error("a failed lookup was stored")
+	}
+}

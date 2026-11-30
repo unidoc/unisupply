@@ -431,3 +431,31 @@ func TestRegression_FixThatNeedsANewerGoIsSaidAndDoesNotChangeTheLetter(t *testi
 		t.Error("a release candidate is not a go directive")
 	}
 }
+
+// A failed severity lookup that cannot change the letter does not make the grade Pending, and the row says which advisories it
+// was graded without (severity_unknown). An unpublished severity is not listed: it is an estimate, not a failed lookup.
+func TestRegression_SeverityUnknownListsTheFailedLookups(t *testing.T) {
+	failed := fnd("GO-2026-0002", "", "called")
+	failed.SeverityLookupFailed = true
+	unscored := fnd("GO-2026-0003", "", "called")
+	r := run(Input{Self: self(), Deps: []Row{dep("example.com/x", fnd("GO-2026-0001", "CRITICAL", "called"), failed, unscored)}})
+	if r.Pending != nil || r.Letter != LetterF {
+		t.Fatalf("%+v %s", r.Pending, r.Letter)
+	}
+	x := row(t, r, "example.com/x")
+	if len(x.SeverityUnknown) != 1 || x.SeverityUnknown[0] != "GO-2026-0002" {
+		t.Errorf("severity_unknown = %v", x.SeverityUnknown)
+	}
+	if s := row(t, r, "example.com/app"); s.SeverityUnknown != nil {
+		t.Errorf("the module's own row: %v", s.SeverityUnknown)
+	}
+	b, _ := json.Marshal(x)
+	if !strings.Contains(string(b), `"severity_unknown":["GO-2026-0002"]`) {
+		t.Errorf("JSON = %s", b)
+	}
+	// with no failed lookup the field is absent
+	clean := run(Input{Self: self(), Deps: []Row{dep("example.com/y", fnd("GO-2026-0004", "LOW", "called"))}})
+	if b, _ := json.Marshal(clean.Rows); strings.Contains(string(b), "severity_unknown") {
+		t.Errorf("JSON = %s", b)
+	}
+}

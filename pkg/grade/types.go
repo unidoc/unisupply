@@ -297,6 +297,10 @@ type RowResult struct {
 	UpkeepMissed   bool            `json:"upkeep_missing,omitempty"`
 	ArchivedUnread bool            `json:"archived_unread,omitempty"` // graded without the archived flag (see Upkeep.ArchivedUnread)
 	Findings       []FindingResult `json:"findings,omitempty"`
+	// SeverityUnknown lists, sorted, the advisories of the row whose severity lookup failed (Finding.SeverityLookupFailed):
+	// scored as medium, like an unpublished severity. When a different severity could change the letter the grade is Pending
+	// (severity_lookup) and names them; otherwise the letter stands and this says which severities it was graded without.
+	SeverityUnknown []string `json:"severity_unknown,omitempty"`
 }
 
 // TreeRow is a whole-tree rule that raised the letter: it appears as its own row.
