@@ -444,7 +444,7 @@ read, and stamped with the time it was looked up; an answer from the enricher's 
 the cache. A stamp later than the date of the grade counts as fresh. A fact already in the store is never replaced by an older
 answer, and the analysis's own word is not written over an answer the grade stored. A lookup that failed is not stored; the
 enricher's own cache decides when it is asked again: after a day for an ID OSV has no record of or answers with another ID's
-record, after one hour for other failures, after two minutes after a rate limit. A lookup cut off by the deadline is not cached.
+record, after one hour for other failures, and two minutes after a rate limit. A lookup cut off by the deadline is not cached.
 
 One grade sends a lookup request for at most `runner.Options.MaxAdvisoryLookups` distinct advisories (200 when zero or less).
 Only an advisory that costs a request takes a slot. One that a fresh fact answers, one the catalog answers as above, a malformed

@@ -408,7 +408,7 @@ func (e *VulnEnricher) enrich(ctx context.Context, v *Vulnerability, idOnly, cac
 		return append(warnings, failLookup(v, false, noRecordReason)), out
 	}
 	if idOnly && osvResult != nil && recordID != v.ID {
-		// A record of another advisory is not this one's answer: a failed lookup, cached as one.
+		// A record of another advisory is not this one's answer: a failed lookup, cached for a day (see loadCache).
 		v.Aliases, out.record = nil, false
 		e.saveCache(v.ID, &enrichResult{Source: sourceOtherRecord, FailReason: otherRecordReason, RecordID: recordID}, true)
 		return append(warnings, failLookup(v, false, otherRecordReason)), out

@@ -1133,6 +1133,12 @@ func TestStoreOwnLookupsOnly_StdlibFixRequiresGoIsNotTheAnalysiss(t *testing.T) 
 	if fx, ok, _ := own.GetFix(ctx, stdlibModule, "go1.26.9"); !ok || fx.RequiresGo == "9.99" {
 		t.Errorf("stored fix = %+v %v, want the proxy's date without the analysis's Go release", fx, ok)
 	}
+	// without a store the graded finding does not keep it either
+	vulns[stdlibModule][0].FixRequiresGo = "9.99"
+	resolveFixes(ctx, &factReader{date: gradeDate, analysed: gradeDate}, opts, vulns)
+	if v := vulns[stdlibModule][0]; v.FixDateSource != scanner.FixDateModuleProxy || v.FixRequiresGo != "" {
+		t.Errorf("without a store: finding = %+v", v)
+	}
 }
 
 // Advisories that keep failing cannot take every slot of the cap on every grade: each grade starts its pass at another place
