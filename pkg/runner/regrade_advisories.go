@@ -54,7 +54,7 @@ const (
 
 // advisoryStage is the grade's own advisory lookups: for an analysis made without them (schema version 2) every finding's
 // severity and known-exploited status come from a fresh fact or a lookup, and with Options.GradeAdvisoryLookups an
-// analysis's failed lookups are made again. Each answer is stored as it arrives, stamped with the wall clock.
+// analysis's failed lookups are made again. Each answer is stored as it arrives, stamped with when it was looked up.
 type advisoryStage struct {
 	fr      *factReader
 	skipped bool // the analysis was made without the lookups
@@ -275,14 +275,18 @@ func (s *advisoryStage) kevStaleSince() time.Time {
 	return time.Time{}
 }
 
-// store writes one answer, stamped with the wall clock. A known-exploited status the stage could not read is taken from the
-// fact it replaces, so what could not be learned is not forgotten.
+// store writes one answer, stamped with when it was looked up (an answer from the enricher's cache keeps the time of the
+// lookup behind it, so it is not fresh for longer than that lookup). A known-exploited status the stage could not read is
+// taken from the fact it replaces, so what could not be learned is not forgotten.
 func (s *advisoryStage) store(ctx context.Context, ans *scanner.AdvisoryAnswer, cat scanner.KEVCatalog, cve string, old *facts.Advisory) {
 	if !s.fr.active() {
 		return
 	}
 	adv := &facts.Advisory{ID: ans.ID, Aliases: ans.Aliases, Severity: ans.Severity, SeveritySource: ans.Source,
-		PublishedAt: ans.PublishedAt, FetchedAt: s.now().UTC()}
+		PublishedAt: ans.PublishedAt, FetchedAt: ans.FetchedAt.UTC()}
+	if ans.FetchedAt.IsZero() {
+		adv.FetchedAt = s.now().UTC()
+	}
 	switch {
 	case cat.Entries != nil && cve != "":
 		e, in := cat.Entries[cve]

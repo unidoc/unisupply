@@ -207,6 +207,9 @@ type AdvisoryAnswer struct {
 	Errors []string
 	// Cached is true when the answer came from the disk cache: no request was made.
 	Cached bool
+	// FetchedAt is when the answer was looked up: the time of the request, or, for an answer from the disk cache, the time
+	// of the lookup that wrote the cache entry. Zero for a malformed ID.
+	FetchedAt time.Time
 }
 
 // CVE is the CVE ID the known-exploited and EPSS catalogs are read by: the ID itself when it is a CVE, otherwise the first
@@ -245,7 +248,7 @@ func (e *VulnEnricher) CachedAdvisory(id string) (a AdvisoryAnswer, ok bool) {
 // answerOf is the AdvisoryAnswer for the state enrich left on v.
 func answerOf(id string, v *Vulnerability, out enrichOutcome) (a AdvisoryAnswer) {
 	a = AdvisoryAnswer{ID: id, Record: out.record, Aliases: v.Aliases, PublishedAt: v.PublishedAt, SeverityAlias: v.SeverityAlias,
-		Cached: out.cached}
+		Cached: out.cached, FetchedAt: out.fetchedAt}
 	switch {
 	case !v.EnrichmentAttempted:
 		a.Failed, a.Source = true, "none"
@@ -291,6 +294,7 @@ func isAnswer(r *enrichResult) bool {
 // was made) and whether OSV had a record of the ID.
 type enrichOutcome struct {
 	cached, record bool
+	fetchedAt      time.Time // when the answer was looked up (the cache entry's time on a hit)
 }
 
 // enrich is Enrich. With idOnly, v's own aliases are ignored and those of OSV's record of v.ID are used (and set on v), and a
@@ -323,8 +327,8 @@ func (e *VulnEnricher) enrich(ctx context.Context, v *Vulnerability, idOnly, cac
 
 	// Try the cache first. A lookup by ID has its own cache file, so it never reads an answer that rested on aliases the
 	// caller supplied, and it never changes what Enrich reads.
-	if cached, ok := e.loadCache(v.ID, idOnly); ok {
-		out.cached = true
+	if cached, at, ok := e.loadCache(v.ID, idOnly); ok {
+		out.cached, out.fetchedAt = true, at
 		if idOnly && cached != nil {
 			v.Aliases, out.record = cached.Aliases, cached.OSVRecord
 		}
@@ -359,6 +363,7 @@ func (e *VulnEnricher) enrich(ctx context.Context, v *Vulnerability, idOnly, cac
 	if cacheOnly {
 		return warnings, out
 	}
+	out.fetchedAt = e.now()
 
 	// allAnswered records whether every source consulted answered
 	// authoritatively: OSV with 200 or 404, NVD and GitHub with 200. Only then
@@ -943,11 +948,11 @@ func (e *VulnEnricher) ensureCacheDir() error {
 	return os.MkdirAll(e.cacheDir, cacheDirMode)
 }
 
-// loadCache returns a cached enrichResult if one exists and is still within its
+// loadCache returns a cached enrichResult, with the time its entry was written, if one exists and is still within its
 // TTL (24h for successes, 1h for failures and unscored answers). Returns
-// (nil, false) on any miss or error, including a version mismatch — which acts
+// ok false on any miss or error, including a version mismatch — which acts
 // as a one-time self-healing invalidation when the on-disk shape changes.
-func (e *VulnEnricher) loadCache(id string, byID bool) (*enrichResult, bool) {
+func (e *VulnEnricher) loadCache(id string, byID bool) (res *enrichResult, fetchedAt time.Time, ok bool) {
 	version := currentCacheVersion
 	if byID {
 		version = idCacheVersion
@@ -955,16 +960,16 @@ func (e *VulnEnricher) loadCache(id string, byID bool) (*enrichResult, bool) {
 	path := e.cacheFilePath(id, byID)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 
 	var entry vulnCacheEntry
 	if err := json.Unmarshal(data, &entry); err != nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 
 	if entry.Version != version {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 
 	// Failures and unscored answers share the short TTL. Unscored is an
@@ -979,10 +984,10 @@ func (e *VulnEnricher) loadCache(id string, byID bool) (*enrichResult, bool) {
 	}
 
 	if e.now().Sub(entry.FetchedAt) > ttl {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 
-	return entry.Result, true
+	return entry.Result, entry.FetchedAt, true
 }
 
 // saveCache persists an enrichResult to disk with mode 0600. It writes a temporary file in the cache directory and renames

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -789,5 +790,96 @@ func TestGrade_KEVOnlyLookupOfAVersion1Finding(t *testing.T) {
 	}
 	if v := gradedVuln(t, res, id); v.KEVChecked || v.Severity != "HIGH" {
 		t.Errorf("without the option: %+v", v)
+	}
+}
+
+// A stored answer is stamped with when it was looked up, not when the grade stored it: an answer from the enricher's cache
+// keeps the cache entry's time, so it is not fresh for longer than the lookup behind it.
+func TestGrade_StoredAnswerKeepsWhenItWasLookedUp(t *testing.T) {
+	const id = "GO-2025-0050"
+	h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW")}, nil)
+	h.cacheDir = t.TempDir()
+	an := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: id, Reachability: "imported"})
+	if _, err := Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	// the cache entry was written 23 hours ago
+	looked := time.Now().Add(-23 * time.Hour).UTC().Truncate(time.Second)
+	path := filepath.Join(h.cacheDir, "id-"+id+".json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(data, &entry); err != nil {
+		t.Fatal(err)
+	}
+	entry["fetched_at"] = looked.Format(time.RFC3339)
+	if data, err = json.Marshal(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := lookupStore(t)
+	if _, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	a, ok, _ := store.GetAdvisory(context.Background(), id)
+	if !ok || !a.FetchedAt.Equal(looked) || h.asked(id) != 1 {
+		t.Fatalf("stored = %+v after %d requests, want fetched at %v", a, h.asked(id), looked)
+	}
+	if facts.Fresh(a.FetchedAt, looked.Add(25*time.Hour), facts.DefaultPolicy.Advisory) {
+		t.Error("the stored answer is fresh 25 hours after its lookup")
+	}
+}
+
+// A version 1 finding whose lookup failed, with a fresh unscored fact newer than the analysis, becomes unscored (not failed)
+// under GradeAdvisoryLookups, with no lookup.
+func TestGrade_Version1FailedLookupTakesANewerUnscoredFact(t *testing.T) {
+	const id = "GO-2025-0051"
+	h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW")}, nil)
+	store := lookupStore(t)
+	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: id, SeveritySource: "unscored", KEVChecked: true, FetchedAt: gradeDate})
+	an := lookupAnalysis(1, gradeDate.Add(-time.Hour), failedLookup(id))
+	res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); v.EnrichmentFailed || v.SeveritySource != "unscored" || v.Severity != "UNKNOWN" || h.asked(id) != 0 {
+		t.Errorf("finding = %+v after %d requests", v, h.asked(id))
+	}
+}
+
+// A version 1 finding with a CVE alias whose known-exploited status was not checked, under GradeAdvisoryLookups: a fresh fact
+// newer than the analysis answers it; one older than the analysis does not, and the catalog is read by the fact's CVE (no
+// lookup is needed for the KEV status alone).
+func TestGrade_Version1KEVCheckFromFacts(t *testing.T) {
+	const id, cve = "GO-2025-0052", "CVE-2025-0052"
+	finding := scanner.Vulnerability{ID: id, Aliases: []string{cve}, Severity: "HIGH", SeveritySource: "osv", Reachability: "imported", EnrichmentAttempted: true}
+	cases := []struct {
+		name    string
+		factAt  time.Time
+		wantKEV bool // the fact says listed, the catalog says not
+	}{
+		{"newer fact", gradeDate, true},
+		{"older fact", gradeDate.Add(-2 * time.Hour), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW", cve)}, nil)
+			store := lookupStore(t)
+			_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: id, Aliases: []string{cve}, Severity: "HIGH", SeveritySource: "osv",
+				KEVChecked: true, InKEV: true, KEVDateAdded: "2025-12-01", FetchedAt: c.factAt})
+			an := lookupAnalysis(1, gradeDate.Add(-time.Hour), finding)
+			res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v := gradedVuln(t, res, id); !v.KEVChecked || v.InKEV != c.wantKEV || v.Severity != "HIGH" || h.asked(id) != 0 {
+				t.Errorf("finding = %+v after %d requests", v, h.asked(id))
+			}
+		})
 	}
 }

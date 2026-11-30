@@ -240,3 +240,22 @@ func TestLookupAdvisory_AnswerWithoutItsRecordIsNotServed(t *testing.T) {
 		t.Errorf("served an answer with no record of the ID: %+v", a)
 	}
 }
+
+// An answer says when it was looked up: the time of the request for a lookup, and the time of the cache entry for an answer
+// from the cache, however long after it is read.
+func TestAdvisoryAnswer_FetchedAt(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{"GO-2026-0009": `{"id":"GO-2026-0009","database_specific":{"severity":"LOW"}}`}, http.StatusOK)
+	looked := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	now := looked
+	e := newEnricherWithTransport(t, rt, "", func() time.Time { return now })
+	if a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0009"); a.Cached || !a.FetchedAt.Equal(looked) {
+		t.Errorf("lookup = %+v, want fetched at %v", a, looked)
+	}
+	now = looked.Add(23 * time.Hour)
+	if a, ok := e.CachedAdvisory("GO-2026-0009"); !ok || !a.FetchedAt.Equal(looked) {
+		t.Errorf("cached = %+v %v, want fetched at %v", a, ok, looked)
+	}
+	if a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0009"); !a.Cached || !a.FetchedAt.Equal(looked) || asked["/v1/vulns/GO-2026-0009"] != 1 {
+		t.Errorf("lookup from the cache = %+v after %v", a, asked)
+	}
+}
