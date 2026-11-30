@@ -394,10 +394,14 @@ func (e *VulnEnricher) enrich(ctx context.Context, v *Vulnerability, idOnly, cac
 		v.Aliases = osvAliases
 	}
 	save := func(r *enrichResult) {
+		c := *r
 		if idOnly {
-			r.Aliases, r.OSVRecord, r.RecordID = osvAliases, osvResult != nil, recordID
+			c.Aliases, c.OSVRecord, c.RecordID = osvAliases, osvResult != nil, recordID
+		} else {
+			// Enrich's entries are as they were before the lookups by ID
+			c.Aliases, c.OSVRecord, c.RecordID = nil, false, ""
 		}
-		e.saveCache(v.ID, r, idOnly)
+		e.saveCache(v.ID, &c, idOnly)
 	}
 	if idOnly && noRecord {
 		save(&enrichResult{Source: sourceNoRecord, FailReason: noRecordReason})
@@ -492,6 +496,8 @@ func (e *VulnEnricher) enrich(ctx context.Context, v *Vulnerability, idOnly, cac
 
 	// A lookup failed — cache the failure for 1h so transient outages don't
 	// hammer three APIs on every scan, and apply the failure state to the vuln.
+	// A lookup cut off by its context (the caller's deadline) is not cached:
+	// the sources did not fail, and the next lookup asks again.
 	failureResult := &enrichResult{Source: "none"}
 	reason := ""
 	if nvdFail != nil {
@@ -499,7 +505,9 @@ func (e *VulnEnricher) enrich(ctx context.Context, v *Vulnerability, idOnly, cac
 		failureResult.FailReason = nvdFail.reason
 		reason = nvdFail.reason
 	}
-	save(failureResult)
+	if ctx.Err() == nil {
+		save(failureResult)
+	}
 	warnings = append(warnings, failLookup(v, failureResult.RateLimited, reason))
 	return warnings, out
 }
@@ -949,7 +957,7 @@ func (e *VulnEnricher) ensureCacheDir() error {
 }
 
 // loadCache returns a cached enrichResult, with the time its entry was written, if one exists and is still within its
-// TTL (24h for successes, 1h for failures and unscored answers). Returns
+// TTL (24h for successes and for no record or another ID's record, 1h for other failures and unscored answers). Returns
 // ok false on any miss or error, including a version mismatch — which acts
 // as a one-time self-healing invalidation when the on-disk shape changes.
 func (e *VulnEnricher) loadCache(id string, byID bool) (res *enrichResult, fetchedAt time.Time, ok bool) {
@@ -974,9 +982,14 @@ func (e *VulnEnricher) loadCache(id string, byID bool) (res *enrichResult, fetch
 
 	// Failures and unscored answers share the short TTL. Unscored is an
 	// answer, but a fresh advisory's score is often published within days,
-	// and rechecking hourly picks it up sooner.
+	// and rechecking hourly picks it up sooner. A lookup by ID that found no
+	// record of the ID, or a record of another ID, keeps the long TTL: that
+	// does not change from one hour to the next, and an invented ID must not
+	// come back every hour to take a lookup.
 	ttl := cacheTTL
-	if entry.Result == nil || entry.Result.Source == "none" || entry.Result.Source == "unscored" || entry.Result.Severity == "" {
+	switch {
+	case entry.Result != nil && (entry.Result.Source == sourceNoRecord || entry.Result.Source == sourceOtherRecord):
+	case entry.Result == nil || entry.Result.Source == "none" || entry.Result.Source == "unscored" || entry.Result.Severity == "":
 		ttl = cacheFailTTL
 		if entry.Result != nil && entry.Result.Source == "none" && entry.Result.RateLimited {
 			ttl = cacheRateLimitFailTTL
@@ -990,8 +1003,7 @@ func (e *VulnEnricher) loadCache(id string, byID bool) (res *enrichResult, fetch
 	return entry.Result, entry.FetchedAt, true
 }
 
-// saveCache persists an enrichResult to disk with mode 0600. It writes a temporary file in the cache directory and renames
-// it, so a reader never sees a partial entry.
+// saveCache persists an enrichResult to disk with writeCacheFile.
 func (e *VulnEnricher) saveCache(id string, result *enrichResult, byID bool) {
 	version := currentCacheVersion
 	if byID {
@@ -1010,7 +1022,12 @@ func (e *VulnEnricher) saveCache(id string, result *enrichResult, byID bool) {
 	if err != nil {
 		return
 	}
+	e.writeCacheFile(e.cacheFilePath(id, byID), data)
+}
 
+// writeCacheFile writes data to path with mode 0600. It writes a temporary file in the cache directory and renames it, so a
+// reader never sees a partial entry.
+func (e *VulnEnricher) writeCacheFile(path string, data []byte) {
 	tmp, err := os.CreateTemp(e.cacheDir, "tmp-*")
 	if err != nil {
 		return
@@ -1030,7 +1047,7 @@ func (e *VulnEnricher) saveCache(id string, result *enrichResult, byID bool) {
 		return
 	}
 	// A crash between the write and the rename leaves a tmp-* file behind, which is accepted.
-	if err := os.Rename(tmp.Name(), e.cacheFilePath(id, byID)); err != nil {
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		_ = os.Remove(tmp.Name())
 	}
 }
@@ -1070,7 +1087,7 @@ func (e *VulnEnricher) loadAliasCache(alias string) (severity string, hit bool) 
 	return entry.Severity, true
 }
 
-// saveAliasCache persists an alias lookup result with mode 0600.
+// saveAliasCache persists an alias lookup result with writeCacheFile.
 func (e *VulnEnricher) saveAliasCache(alias, severity string) {
 	if err := e.ensureCacheDir(); err != nil {
 		return
@@ -1083,5 +1100,5 @@ func (e *VulnEnricher) saveAliasCache(alias, severity string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(e.aliasCacheFilePath(alias), data, cacheFileMode)
+	e.writeCacheFile(e.aliasCacheFilePath(alias), data)
 }

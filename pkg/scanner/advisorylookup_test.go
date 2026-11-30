@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -232,7 +233,7 @@ func TestLookupAdvisory_AnswerWithoutItsRecordIsNotServed(t *testing.T) {
 	rt, _ := osvRecords(t, map[string]string{"GO-2026-0011": `{"id":"GO-2026-0011"}`}, http.StatusOK)
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	e := newEnricherWithTransport(t, rt, "", func() time.Time { return now })
-	entry := `{"version":2,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv"}}`
+	entry := fmt.Sprintf(`{"version":%d,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv"}}`, idCacheVersion)
 	if err := os.WriteFile(filepath.Join(e.cacheDir, "id-GO-2026-0011.json"), []byte(entry), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -257,5 +258,108 @@ func TestAdvisoryAnswer_FetchedAt(t *testing.T) {
 	}
 	if a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0009"); !a.Cached || !a.FetchedAt.Equal(looked) || asked["/v1/vulns/GO-2026-0009"] != 1 {
 		t.Errorf("lookup from the cache = %+v after %v", a, asked)
+	}
+}
+
+// No record of the ID, or a record of another ID, does not change from one hour to the next: the failure is cached as long as
+// an answer, so invented IDs do not come back to take a grade's lookups every hour. Other failures keep the short TTL.
+func TestLookupAdvisory_NoRecordAndOtherRecordAreCachedADay(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{"GO-2026-0030": `{"id":"GO-2026-9030"}`}, http.StatusOK)
+	looked := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	now := looked
+	e := newEnricherWithTransport(t, rt, "", func() time.Time { return now })
+	for _, id := range []string{"GO-2026-0404", "GO-2026-0030"} {
+		if a, _ := e.LookupAdvisory(context.Background(), id); !a.Failed {
+			t.Fatalf("%s: answer = %+v", id, a)
+		}
+	}
+	now = looked.Add(23 * time.Hour)
+	for _, id := range []string{"GO-2026-0404", "GO-2026-0030"} {
+		if a, ok := e.CachedAdvisory(id); !ok || !a.Failed {
+			t.Errorf("%s after 23 hours: cached = %+v %v, want the failure still cached", id, a, ok)
+		}
+	}
+	now = looked.Add(25 * time.Hour)
+	for _, id := range []string{"GO-2026-0404", "GO-2026-0030"} {
+		if _, ok := e.CachedAdvisory(id); ok {
+			t.Errorf("%s after 25 hours is still cached", id)
+		}
+	}
+	if len(asked) != 2 {
+		t.Errorf("requests = %v", asked)
+	}
+
+	down, _ := osvRecords(t, nil, http.StatusServiceUnavailable)
+	now = looked
+	e = newEnricherWithTransport(t, down, "", func() time.Time { return now })
+	e.LookupAdvisory(context.Background(), "GO-2026-0503")
+	now = looked.Add(2 * time.Hour)
+	if _, ok := e.CachedAdvisory("GO-2026-0503"); ok {
+		t.Error("a failed request is cached for more than an hour")
+	}
+}
+
+// A lookup cut off by its context (the caller's deadline) is not a failure of the sources: nothing is cached, and the next
+// lookup asks again.
+func TestLookupAdvisory_CancelledLookupIsNotCached(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		cancel()
+		return nil, context.Canceled
+	})
+	e := newEnricherWithTransport(t, rt, "", nil)
+	if a, _ := e.LookupAdvisory(ctx, "GO-2026-0031"); !a.Failed {
+		t.Fatalf("answer = %+v", a)
+	}
+	if a, ok := e.CachedAdvisory("GO-2026-0031"); ok {
+		t.Errorf("a lookup cut off by its context was cached: %+v", a)
+	}
+	v := &Vulnerability{ID: "GO-2026-0031", Severity: "UNKNOWN"}
+	e.Enrich(ctx, v)
+	if _, err := os.Stat(e.cacheFilePath("GO-2026-0031", false)); err == nil {
+		t.Error("Enrich cut off by its context left a cache entry")
+	}
+}
+
+// Enrich's cache entries are as they were before the lookups by ID: no aliases, record flag or record id.
+func TestEnrich_CacheEntryHasNoRecordFields(t *testing.T) {
+	rt, _ := osvRecords(t, map[string]string{
+		"GO-2026-0032":        `{"id":"GO-2026-0032","aliases":["GHSA-jjjj-kkkk-llll"]}`,
+		"GHSA-jjjj-kkkk-llll": `{"id":"GHSA-jjjj-kkkk-llll","aliases":["CVE-2026-3232"],"database_specific":{"severity":"HIGH"}}`,
+		"GO-2026-0033":        `{"id":"GO-2026-0033","aliases":["CVE-2026-3333"],"database_specific":{"severity":"LOW"}}`,
+	}, http.StatusOK)
+	e := newEnricherWithTransport(t, rt, "", nil)
+	for _, v := range []*Vulnerability{
+		{ID: "GO-2026-0032", Severity: "UNKNOWN", Aliases: []string{"GHSA-jjjj-kkkk-llll"}},
+		{ID: "GO-2026-0033", Severity: "UNKNOWN"},
+	} {
+		e.Enrich(context.Background(), v)
+		if v.Severity == "UNKNOWN" {
+			t.Fatalf("Enrich = %+v", v)
+		}
+		data, err := os.ReadFile(e.cacheFilePath(v.ID, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{`"aliases"`, `"osv_record"`, `"record_id"`} {
+			if strings.Contains(string(data), field) {
+				t.Errorf("%s: Enrich's entry has %s: %s", v.ID, field, data)
+			}
+		}
+	}
+}
+
+// recordAliases keeps only GHSA and CVE aliases, and at most maxRecordAliases of them.
+func TestRecordAliases_PrefixesAndCap(t *testing.T) {
+	if got := recordAliases("GO-2026-0001", []string{"GO-2026-0002", "PYSEC-2026-1", "CVE-2026-1", "GHSA-aaaa-bbbb-cccc"}); !slices.Equal(got, []string{"CVE-2026-1", "GHSA-aaaa-bbbb-cccc"}) {
+		t.Errorf("aliases = %v", got)
+	}
+	var many []string
+	for i := range maxRecordAliases + 6 {
+		many = append(many, fmt.Sprintf("CVE-2026-%04d", i))
+	}
+	if got := recordAliases("GO-2026-0001", many); len(got) != maxRecordAliases || got[0] != "CVE-2026-0000" {
+		t.Errorf("%d aliases, first %q", len(got), got[0])
 	}
 }
