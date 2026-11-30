@@ -1,0 +1,192 @@
+package scanner
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// osvRecords answers OSV's /v1/vulns/<id> from a map (a missing ID is a 404) and fails the test on any other host. It counts
+// the requests by path.
+func osvRecords(t *testing.T, records map[string]string, status int) (http.RoundTripper, map[string]int) {
+	t.Helper()
+	asked := map[string]int{}
+	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != osvHost {
+			t.Errorf("request to %s: only OSV may be asked here", req.URL)
+			return nil, io.ErrUnexpectedEOF
+		}
+		asked[req.URL.Path]++
+		id := strings.TrimPrefix(req.URL.Path, "/v1/vulns/")
+		code, body := status, records[id]
+		if code == http.StatusOK && body == "" {
+			code, body = http.StatusNotFound, `{"code":5,"message":"Bug not found"}`
+		}
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	}), asked
+}
+
+// The aliases come from OSV's record of the ID, and a cache hit has them too.
+func TestLookupAdvisory_AliasesComeFromOSVsRecord(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{
+		"GO-2026-0001": `{"id":"GO-2026-0001","aliases":["CVE-2026-1111","GHSA-aaaa-bbbb-cccc","not an id","GO-2026-0001"],"published":"2026-01-02T00:00:00Z","database_specific":{"severity":"HIGH"}}`,
+	}, http.StatusOK)
+	e := newEnricherWithTransport(t, rt, "", nil)
+
+	a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0001")
+	if a.Failed || a.Severity != "HIGH" || a.Source != "osv" || a.PublishedAt == nil || !a.Record || a.Cached {
+		t.Fatalf("answer = %+v", a)
+	}
+	if want := []string{"CVE-2026-1111", "GHSA-aaaa-bbbb-cccc"}; !slices.Equal(a.Aliases, want) || a.CVE() != "CVE-2026-1111" {
+		t.Errorf("aliases = %v, CVE = %q, want %v", a.Aliases, a.CVE(), want)
+	}
+
+	again, _ := e.LookupAdvisory(context.Background(), "GO-2026-0001")
+	if asked["/v1/vulns/GO-2026-0001"] != 1 {
+		t.Errorf("OSV was asked %d times, want once (the second answer comes from the cache)", asked["/v1/vulns/GO-2026-0001"])
+	}
+	if again.Severity != "HIGH" || !slices.Equal(again.Aliases, a.Aliases) || !again.Record || !again.Cached {
+		t.Errorf("cached answer = %+v", again)
+	}
+}
+
+// Without a severity on its own record, the advisory is resolved from the records of OSV's aliases, not from any the caller
+// knows of: LookupAdvisory takes the ID alone.
+func TestLookupAdvisory_FollowsOSVsAliasesOnly(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{
+		"GO-2026-0002":        `{"id":"GO-2026-0002","aliases":["GHSA-cccc-dddd-eeee"]}`,
+		"GHSA-cccc-dddd-eeee": `{"id":"GHSA-cccc-dddd-eeee","database_specific":{"severity":"CRITICAL"}}`,
+	}, http.StatusOK)
+	e := newEnricherWithTransport(t, rt, "", nil)
+
+	a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0002")
+	if a.Failed || a.Severity != "CRITICAL" || a.SeverityAlias != "GHSA-cccc-dddd-eeee" {
+		t.Fatalf("answer = %+v", a)
+	}
+	if len(asked) != 2 {
+		t.Errorf("requests = %v, want the record and its one alias", asked)
+	}
+
+	// Enrich keeps reading the finding's own aliases, as before
+	v := &Vulnerability{ID: "GO-2026-0003", Severity: "UNKNOWN", Aliases: []string{"GHSA-cccc-dddd-eeee"}}
+	e.Enrich(context.Background(), v)
+	if v.Severity != "CRITICAL" || !slices.Equal(v.Aliases, []string{"GHSA-cccc-dddd-eeee"}) {
+		t.Errorf("Enrich = %+v", v)
+	}
+}
+
+// A record without a severity, for an ID with no CVE, is an answer: unscored. A 404 on the ID's own record is a failed lookup,
+// cached (the next answer makes no request), while Enrich keeps reading a 404 as unscored. A 5xx is a failed lookup; a
+// malformed ID makes no request.
+func TestLookupAdvisory_UnscoredFailedAndMalformed(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{"GO-2026-0200": `{"id":"GO-2026-0200"}`}, http.StatusOK)
+	e := newEnricherWithTransport(t, rt, "", nil)
+	a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0200")
+	if a.Failed || a.Source != "unscored" || a.Severity != "" || !a.Record || a.Aliases != nil || a.Cached {
+		t.Errorf("unscored answer = %+v", a)
+	}
+
+	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0404")
+	if !a.Failed || a.Source != "none" || a.Record || len(a.Errors) == 0 || !strings.Contains(a.Errors[0], "no record") {
+		t.Errorf("404 answer = %+v", a)
+	}
+	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0404")
+	if !a.Failed || !a.Cached || asked["/v1/vulns/GO-2026-0404"] != 1 {
+		t.Errorf("cached 404 answer = %+v after %v", a, asked)
+	}
+	v := &Vulnerability{ID: "GO-2026-0404", Severity: "UNKNOWN"}
+	e.Enrich(context.Background(), v)
+	if v.SeveritySource != "unscored" || v.EnrichmentFailed || asked["/v1/vulns/GO-2026-0404"] != 2 {
+		t.Errorf("Enrich after a 404 lookup = %+v after %v (it asks again and keeps its own rule)", v, asked)
+	}
+	// and an unscored entry Enrich wrote for a 404 is a failed lookup for LookupAdvisory, from the cache
+	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0404")
+	if !a.Failed || !a.Cached || asked["/v1/vulns/GO-2026-0404"] != 2 {
+		t.Errorf("lookup after Enrich = %+v after %v", a, asked)
+	}
+
+	down, downAsked := osvRecords(t, nil, http.StatusServiceUnavailable)
+	e = newEnricherWithTransport(t, down, "", nil)
+	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0503")
+	if !a.Failed || a.Source != "none" || a.Record || a.Cached || len(a.Errors) == 0 {
+		t.Errorf("503 answer = %+v", a)
+	}
+
+	n := len(downAsked)
+	a, _ = e.LookupAdvisory(context.Background(), "../../etc/passwd")
+	if !a.Failed || len(downAsked) != n || ValidVulnID("../../etc/passwd") || !ValidVulnID("GO-2026-0503") {
+		t.Errorf("malformed ID: answer %+v, requests %v", a, downAsked)
+	}
+}
+
+// OSV's answer must be the record of the ID asked for: a record of another ID is a failed lookup, nothing of it is used, and the
+// failure is cached (the next answer makes no request). A record of another ID that Enrich cached is not served either, while
+// Enrich keeps using it as before.
+func TestLookupAdvisory_RecordOfAnotherIDFails(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{
+		"GO-2026-0005": `{"id":"GO-2026-9999","aliases":["CVE-2026-5555"],"database_specific":{"severity":"LOW"}}`,
+		"GO-2026-0006": `{"id":"GO-2026-9998","database_specific":{"severity":"HIGH"}}`,
+	}, http.StatusOK)
+	e := newEnricherWithTransport(t, rt, "", nil)
+	for i := range 2 {
+		a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0005")
+		if !a.Failed || a.Record || a.Aliases != nil || a.Severity != "" || a.Cached != (i == 1) {
+			t.Errorf("answer %d = %+v", i, a)
+		}
+	}
+	if asked["/v1/vulns/GO-2026-0005"] != 1 {
+		t.Errorf("requests = %v, want one (the failure is cached)", asked)
+	}
+
+	v := &Vulnerability{ID: "GO-2026-0006", Severity: "UNKNOWN"}
+	e.Enrich(context.Background(), v)
+	if v.Severity != "HIGH" {
+		t.Errorf("Enrich = %+v, want the record's severity as before", v)
+	}
+	if a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0006"); !a.Failed || !a.Cached || a.Severity != "" {
+		t.Errorf("lookup after Enrich cached another ID's record = %+v", a)
+	}
+}
+
+// CachedAdvisory answers from the cache only, with LookupAdvisory's rules, and never makes a request.
+func TestCachedAdvisory(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{"GO-2026-0007": `{"id":"GO-2026-0007","database_specific":{"severity":"MEDIUM"}}`}, http.StatusOK)
+	e := newEnricherWithTransport(t, rt, "", nil)
+	if _, ok := e.CachedAdvisory("GO-2026-0007"); ok || len(asked) != 0 {
+		t.Fatalf("a cold cache answered, or a request was made: %v", asked)
+	}
+	e.LookupAdvisory(context.Background(), "GO-2026-0007")
+	e.LookupAdvisory(context.Background(), "GO-2026-0404")
+	if a, ok := e.CachedAdvisory("GO-2026-0007"); !ok || a.Severity != "MEDIUM" || !a.Cached {
+		t.Errorf("cached answer = %+v %v", a, ok)
+	}
+	if a, ok := e.CachedAdvisory("GO-2026-0404"); !ok || !a.Failed {
+		t.Errorf("cached 404 = %+v %v", a, ok)
+	}
+	if _, ok := e.CachedAdvisory("../x"); ok || asked["/v1/vulns/GO-2026-0007"] != 1 {
+		t.Errorf("requests = %v", asked)
+	}
+}
+
+// An entry written before the cache kept the aliases (version 1) is a miss.
+func TestLookupAdvisory_OldCacheEntryIsAMiss(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{
+		"GO-2026-0004": `{"id":"GO-2026-0004","aliases":["CVE-2026-4444"],"database_specific":{"severity":"LOW"}}`,
+	}, http.StatusOK)
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	e := newEnricherWithTransport(t, rt, "", func() time.Time { return now })
+	old := `{"version":1,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv"}}`
+	if err := os.WriteFile(filepath.Join(e.cacheDir, "GO-2026-0004.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0004")
+	if asked["/v1/vulns/GO-2026-0004"] != 1 || a.Severity != "LOW" || a.CVE() != "CVE-2026-4444" {
+		t.Errorf("answer = %+v after %v", a, asked)
+	}
+}
