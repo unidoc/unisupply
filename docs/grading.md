@@ -451,10 +451,10 @@ Only an advisory that costs a request takes a slot. One that a fresh fact answer
 ID, and one answered from the enricher's own cache (a cached failure included) do not; the cache is read first, so a cached
 answer is used even past the cap. An analysis with more advisories than the cap converges, with or without a store: each grade
 answers up to the cap's advisories, and the next takes them from the store or the cache and looks up others. Each grade starts
-its pass over the sorted IDs at a random place, so advisories that keep failing cannot take the slots on every grade, wherever
-they sort: on every grade each advisory not yet answered is asked with a chance of at least the cap over the number of the
-analysis's advisories, and a failure takes no slot while the cache holds it. EPSS, which the grade does not read, is asked for at most the first
-`MaxAdvisoryLookups` CVEs. The lookups have 5 minutes, or half the time left before the caller's deadline when that is earlier,
+its pass over the sorted IDs at a place taken from the clock, so advisories that keep failing cannot take the slots on every
+grade, wherever they sort: on every grade each advisory not yet answered is asked with a chance of at least the cap over the
+number of the analysis's advisories, and a failure takes no slot while the cache holds it. EPSS, which the grade does not read,
+is asked for at most the first `MaxAdvisoryLookups` CVEs. The lookups have 5 minutes, or half the time left before the caller's deadline when that is earlier,
 and within it the enricher's budget for NVD's pacing (3 minutes); the facts store is read and written with the caller's own
 time. An advisory past the cap or the time, or any advisory when offline, is a failed lookup with no request, though a fresh fact
 or the enricher's cache still answers it. A failed lookup is Pending (`severity_lookup`) when its severity could change the
