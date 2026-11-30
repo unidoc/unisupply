@@ -978,10 +978,17 @@ func TestGrade_FailedLookupThatCannotChangeTheLetterIsListed(t *testing.T) {
 	if res.Grade.Pending != nil || res.Grade.Letter != "F" {
 		t.Fatalf("letter %q, pending %+v", res.Grade.Letter, res.Grade.Pending)
 	}
+	found := false
 	for _, r := range res.Grade.Rows {
-		if r.Module == lookupDep && !slices.Equal(r.SeverityUnknown, []string{"GO-2025-0008"}) {
-			t.Errorf("severity_unknown = %v", r.SeverityUnknown)
+		if r.Module == lookupDep {
+			found = true
+			if !slices.Equal(r.SeverityUnknown, []string{"GO-2025-0008"}) {
+				t.Errorf("severity_unknown = %v", r.SeverityUnknown)
+			}
 		}
+	}
+	if !found {
+		t.Errorf("no row for %s", lookupDep)
 	}
 	if _, ok, _ := store.GetAdvisory(context.Background(), "GO-2025-0008"); ok {
 		t.Error("a failed lookup was stored")

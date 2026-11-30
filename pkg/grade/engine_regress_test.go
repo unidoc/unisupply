@@ -459,3 +459,24 @@ func TestRegression_SeverityUnknownListsTheFailedLookups(t *testing.T) {
 		t.Errorf("JSON = %s", b)
 	}
 }
+
+// A row on a Pending grade still lists its failed lookups, and an advisory whose alias supplied a severity is not listed.
+func TestRegression_SeverityUnknownOnPendingAndMerged(t *testing.T) {
+	failed := fnd("GO-2026-0005", "", "called")
+	failed.SeverityLookupFailed = true
+	r := run(Input{Self: self(), Deps: []Row{dep("example.com/x", failed)}})
+	if r.Pending == nil {
+		t.Fatalf("not pending: %s", r.Letter)
+	}
+	if x := row(t, r, "example.com/x"); len(x.SeverityUnknown) != 1 || x.SeverityUnknown[0] != "GO-2026-0005" {
+		t.Errorf("pending row: severity_unknown = %v", x.SeverityUnknown)
+	}
+
+	a := fnd("GHSA-aaaa-bbbb-cccc", "", "called")
+	a.Aliases, a.SeverityLookupFailed = []string{"CVE-2026-1"}, true
+	c := fnd("CVE-2026-1", "LOW", "called")
+	m := run(Input{Self: self(), Deps: []Row{dep("example.com/y", a, c)}})
+	if y := row(t, m, "example.com/y"); y.SeverityUnknown != nil {
+		t.Errorf("merged row: severity_unknown = %v", y.SeverityUnknown)
+	}
+}
