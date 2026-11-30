@@ -436,6 +436,10 @@ func resolveAllFixDates(ctx context.Context, opts scanner.FixDateOptions, stage 
 		// request, so each finding falls back to its advisory date.
 		if path == stdlibModule {
 			scanner.ResolveStdlibFixDates(ctx, opts, vulns[path])
+			// a standard library fix needs no Go release of its own; whatever an analysis gave is not kept
+			for i := range vulns[path] {
+				vulns[path][i].FixRequiresGo = ""
+			}
 		} else {
 			scanner.ResolveFixDates(ctx, opts, path, vulns[path])
 			// the Go release each fix needs, so the report can say when taking it raises the module's minimum Go

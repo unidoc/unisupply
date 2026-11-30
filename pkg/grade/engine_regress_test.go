@@ -480,3 +480,16 @@ func TestRegression_SeverityUnknownOnPendingAndMerged(t *testing.T) {
 		t.Errorf("merged row: severity_unknown = %v", y.SeverityUnknown)
 	}
 }
+
+// The module's own row lists its own failed lookups.
+func TestRegression_SeverityUnknownOnTheOwnRow(t *testing.T) {
+	failed := fnd("GO-2026-0006", "", "called")
+	failed.Module, failed.SeverityLookupFailed = "example.com/app", true
+	r := run(Input{Self: self(failed), Deps: []Row{dep("example.com/x", fnd("GO-2026-0007", "CRITICAL", "called"))}})
+	if s := row(t, r, "example.com/app"); len(s.SeverityUnknown) != 1 || s.SeverityUnknown[0] != "GO-2026-0006" {
+		t.Errorf("the module's own row: severity_unknown = %v", s.SeverityUnknown)
+	}
+	if x := row(t, r, "example.com/x"); x.SeverityUnknown != nil {
+		t.Errorf("the dependency's row: %v", x.SeverityUnknown)
+	}
+}

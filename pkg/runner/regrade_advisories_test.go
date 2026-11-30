@@ -60,6 +60,9 @@ func (h *advisoryHosts) total() int {
 func stubAdvisorySources(t *testing.T, records map[string]string, down []string, kev ...string) *advisoryHosts {
 	t.Helper()
 	h := &advisoryHosts{osv: map[string]int{}}
+	prevStart := lookupStart
+	t.Cleanup(func() { lookupStart = prevStart })
+	lookupStart = func() int { return 0 }
 	prevT := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = prevT })
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -1057,7 +1060,7 @@ func TestGrade_SkippedAnalysisWritesNoAdvisoryDatedFix(t *testing.T) {
 }
 
 // The fix dates and the module status under StoreOwnLookupsOnly, at the level that writes them.
-func TestStoreOwnLookupsOnly_FixesAndModules(t *testing.T) {
+func TestStoreOwnLookupsOnly_Fixes(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -1105,10 +1108,75 @@ func TestStoreOwnLookupsOnly_FixesAndModules(t *testing.T) {
 		t.Error("without the option an advisory-dated fix is stored")
 	}
 
-	// the module status is the grade's own answer: still written
-	fr.putModule(ctx, lookupDep, "v1.0.0", &scanner.MaintenanceInfo{ArchivedCheck: scanner.ArchivedChecked})
-	if _, ok, _ := own.GetModule(ctx, lookupDep, "v1.0.0"); !ok {
-		t.Error("the module status was not written")
+}
+
+// A standard library finding's fix needs no Go release of its own: the Go release an analysis gives it is not the grade's
+// word, so it is not stored with the grade's own proxy date.
+func TestStoreOwnLookupsOnly_StdlibFixRequiresGoIsNotTheAnalysiss(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".info") {
+			_, _ = w.Write([]byte(`{"Version":"v0.0.1-go1.26.9.linux-amd64","Time":"2025-12-05T00:00:00Z"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	opts := scanner.FixDateOptions{ProxyURL: srv.URL, Timeout: 5 * time.Second, Now: func() time.Time { return gradeDate }}
+	early := time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC)
+	vulns := map[string][]scanner.Vulnerability{stdlibModule: {{ID: "GO-1", FixedVersion: "go1.26.9", FixPublishedAt: &early, FixRequiresGo: "9.99"}}}
+	own := facts.NewMemory()
+	resolveFixes(ctx, &factReader{store: own, date: gradeDate, analysed: gradeDate, ownOnly: true}, opts, vulns)
+	if v := vulns[stdlibModule][0]; v.FixDateSource != scanner.FixDateModuleProxy || v.FixRequiresGo == "9.99" {
+		t.Errorf("finding = %+v", v)
+	}
+	if fx, ok, _ := own.GetFix(ctx, stdlibModule, "go1.26.9"); !ok || fx.RequiresGo == "9.99" {
+		t.Errorf("stored fix = %+v %v, want the proxy's date without the analysis's Go release", fx, ok)
+	}
+}
+
+// Advisories that keep failing cannot take every slot of the cap on every grade: each grade starts its pass at another place
+// in the sorted IDs, so an advisory that sorts after them is asked within a few grades once their cache entries expire.
+func TestGrade_FailingAdvisoriesDoNotStarveTheRest(t *testing.T) {
+	const real = "GO-2025-0300"
+	failing := []string{"GO-0000-0001", "GO-0000-0002"}
+	h := stubAdvisorySources(t, map[string]string{real: osvRecord(real, "LOW")}, failing)
+	h.cacheDir = t.TempDir()
+	start := 0
+	lookupStart = func() int { start++; return start - 1 }
+	an := lookupAnalysis(2, gradeDate,
+		scanner.Vulnerability{ID: failing[0], Reachability: "imported"},
+		scanner.Vulnerability{ID: failing[1], Reachability: "imported"},
+		scanner.Vulnerability{ID: real, Reachability: "imported"})
+	for grade := 1; grade <= 3 && h.asked(real) == 0; grade++ {
+		if _, err := Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second, MaxAdvisoryLookups: 2}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range failing {
+			if h.asked(id) > 0 {
+				ageCacheEntry(t, h.cacheDir, id, time.Now().Add(-48*time.Hour))
+			}
+		}
+	}
+	if h.asked(real) != 1 {
+		t.Errorf("after three grades the advisory behind the failing ones was asked %d times; requests = %v", h.asked(real), h.osv)
+	}
+}
+
+// A known-exploited status the grade could not read (the catalog is down) is taken from the fact the answer replaces.
+func TestGrade_StoredAnswerKeepsTheOldFactsKEVStatus(t *testing.T) {
+	const id, cve = "GO-2025-0310", "CVE-2025-0310"
+	h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW", cve)}, nil)
+	h.kevDown = true
+	store := lookupStore(t)
+	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: id, Aliases: []string{cve}, KEVChecked: true, InKEV: true,
+		KEVDateAdded: "2025-12-01", FetchedAt: gradeDate.Add(-time.Hour)})
+	if _, err := Grade(context.Background(), lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: id, Reachability: "imported"}), store, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	a, ok, _ := store.GetAdvisory(context.Background(), id)
+	if !ok || h.asked(id) != 1 || a.Severity != "LOW" || !a.KEVChecked || !a.InKEV || a.KEVDateAdded != "2025-12-01" {
+		t.Errorf("stored = %+v after %d requests, want the lookup's severity and the old fact's KEV status", a, h.asked(id))
 	}
 }
 

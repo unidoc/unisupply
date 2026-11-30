@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"time"
 
@@ -21,6 +22,10 @@ const defaultMaxAdvisoryLookups = 200
 // only the waiting on NVD's pacing and retries; this bounds the requests to OSV, NVD, GitHub and the catalogs too. A
 // caller's deadline can make it shorter (stageTimeout). Tests shorten it.
 var advisoryStageTimeout = 5 * time.Minute
+
+// lookupStart is where a grade's pass over the sorted advisory IDs starts (taken modulo their number): a random place, so no
+// fixed prefix of IDs takes the cap's slots on every grade. Tests replace it.
+var lookupStart = func() int { return rand.Int() }
 
 // stageTimeout is advisoryStageTimeout, or half the time left before the caller's deadline when that is earlier, so the rest
 // of the grade keeps time.
@@ -90,8 +95,11 @@ func newAdvisoryStage(an *Analysis, fr *factReader, opts *Options, githubToken s
 // the IDs whose answer it stored. A version 1 analysis graded without GradeAdvisoryLookups is left as it is, with no lookup
 // and no store call. The cap counts the IDs that cost a lookup request: one a fresh fact answers, one answered from the
 // enricher's cache (no request is made) and a malformed one take no slot, so an analysis with more advisories than the cap
-// converges over grades, with or without a store, and advisories that keep failing cannot starve the rest. An ID past the
-// cap is a failed lookup.
+// converges over grades, with or without a store. An ID past the cap is a failed lookup. The pass over the sorted IDs starts
+// at a random place each grade (lookupStart), so advisories that keep failing, however many and wherever they sort, cannot
+// take the slots on every grade: on each grade every advisory not yet answered is asked with a chance of at least the cap
+// over the number of the analysis's advisories, and a failure takes no slot while it is cached (an hour, or a day for an ID
+// OSV has no record of or answers with another ID's record).
 func (s *advisoryStage) run(ctx context.Context, vulns map[string][]scanner.Vulnerability) (stored map[string]bool) {
 	if !s.skipped && !s.again {
 		return nil
@@ -103,7 +111,15 @@ func (s *advisoryStage) run(ctx context.Context, vulns map[string][]scanner.Vuln
 
 	byID := s.collect(vulns)
 	s.left, s.cves, s.stored = s.limit, map[string]string{}, map[string]bool{}
-	for _, id := range slices.Sorted(maps.Keys(byID)) {
+	ids := slices.Sorted(maps.Keys(byID))
+	if len(ids) > 0 {
+		start := lookupStart() % len(ids)
+		if start < 0 {
+			start += len(ids)
+		}
+		ids = slices.Concat(ids[start:], ids[:start])
+	}
+	for _, id := range ids {
 		s.advise(ctx, stageCtx, id, byID[id])
 	}
 	if s.skipped {

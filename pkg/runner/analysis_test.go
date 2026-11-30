@@ -503,3 +503,19 @@ func TestAnalyse_SkipAdvisoryLookups(t *testing.T) {
 		t.Errorf("the scanner was asked to skip the lookups: %v, want [true false]", skipAsked)
 	}
 }
+
+// Either mark of an analysis made without the advisory lookups is enough on its own.
+func TestAnalysis_EitherMarkSkipsTheLookups(t *testing.T) {
+	for _, c := range []struct {
+		an   Analysis
+		want bool
+	}{
+		{Analysis{SchemaVersion: analysisSchemaSkippedLookups}, true},
+		{Analysis{SchemaVersion: 1, AdvisoryLookups: AdvisoryLookupsSkipped}, true},
+		{Analysis{SchemaVersion: 1}, false},
+	} {
+		if got := c.an.lookupsSkipped(); got != c.want {
+			t.Errorf("schema %d, lookups %q: skipped = %v, want %v", c.an.SchemaVersion, c.an.AdvisoryLookups, got, c.want)
+		}
+	}
+}

@@ -184,7 +184,9 @@ func resolveFixes(ctx context.Context, fr *factReader, opts scanner.FixDateOptio
 		var todo []int
 		for i := range list {
 			v := &list[i]
-			v.FixReleasedAt, v.FixDateSource = nil, ""
+			// the Go release a fix needs is the grade's word too: set below from the store or its own lookup (none for the
+			// standard library)
+			v.FixReleasedAt, v.FixDateSource, v.FixRequiresGo = nil, "", ""
 			if v.FixedVersion == "" {
 				continue
 			}
