@@ -93,7 +93,7 @@ func TestLookupAdvisory_UnscoredFailedAndMalformed(t *testing.T) {
 	}
 
 	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0404")
-	if !a.Failed || a.Source != "none" || a.Record || len(a.Errors) == 0 || !strings.Contains(a.Errors[0], "no record") {
+	if !a.Failed || a.Source != "none" || a.Record || len(a.Errors) == 0 || !strings.Contains(a.Errors[0], noRecordReason) {
 		t.Errorf("404 answer = %+v", a)
 	}
 	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0404")
@@ -105,9 +105,9 @@ func TestLookupAdvisory_UnscoredFailedAndMalformed(t *testing.T) {
 	if v.SeveritySource != "unscored" || v.EnrichmentFailed || asked["/v1/vulns/GO-2026-0404"] != 2 {
 		t.Errorf("Enrich after a 404 lookup = %+v after %v (it asks again and keeps its own rule)", v, asked)
 	}
-	// and an unscored entry Enrich wrote for a 404 is not read by LookupAdvisory: it asks again and fails on the 404
+	// An unscored entry that Enrich wrote for a 404 is not the lookup's: the lookup still answers from its own cached failure.
 	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0404")
-	if !a.Failed || a.Cached || asked["/v1/vulns/GO-2026-0404"] != 3 {
+	if !a.Failed || !a.Cached || asked["/v1/vulns/GO-2026-0404"] != 2 {
 		t.Errorf("lookup after Enrich = %+v after %v", a, asked)
 	}
 
@@ -117,7 +117,7 @@ func TestLookupAdvisory_UnscoredFailedAndMalformed(t *testing.T) {
 	if !a.Failed || a.Source != "none" || a.Record || a.Cached || len(a.Errors) == 0 || strings.Contains(a.Errors[0], otherRecordReason) {
 		t.Errorf("503 answer = %+v", a)
 	}
-	if again, _ := e.LookupAdvisory(context.Background(), "GO-2026-0503"); again.Cached && strings.Contains(again.Errors[0], otherRecordReason) {
+	if again, _ := e.LookupAdvisory(context.Background(), "GO-2026-0503"); again.Cached && len(again.Errors) > 0 && strings.Contains(again.Errors[0], otherRecordReason) {
 		t.Errorf("503 was cached as a record of another advisory: %+v", again)
 	}
 
@@ -185,7 +185,7 @@ func TestLookupAdvisory_OldCacheEntryIsAMiss(t *testing.T) {
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	e := newEnricherWithTransport(t, rt, "", func() time.Time { return now })
 	old := `{"version":1,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv"}}`
-	if err := os.WriteFile(filepath.Join(e.cacheDir, "GO-2026-0004.json"), []byte(old), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(e.cacheDir, "id-GO-2026-0004.json"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0004")
@@ -194,8 +194,8 @@ func TestLookupAdvisory_OldCacheEntryIsAMiss(t *testing.T) {
 	}
 }
 
-// An entry Enrich wrote may rest on aliases the caller supplied, so a lookup by ID does not serve it: it asks OSV, and
-// follows only the aliases of OSV's own record.
+// An entry Enrich wrote may rest on aliases the caller supplied, so a lookup by ID never reads it: the two keep separate
+// cache entries, and each leaves the other's alone. The lookup asks OSV and follows only the aliases of OSV's own record.
 func TestLookupAdvisory_EnrichEntryIsAMiss(t *testing.T) {
 	rt, asked := osvRecords(t, map[string]string{
 		"GO-2026-0010":        `{"id":"GO-2026-0010"}`,
@@ -219,11 +219,11 @@ func TestLookupAdvisory_EnrichEntryIsAMiss(t *testing.T) {
 	if again, ok := e.CachedAdvisory("GO-2026-0010"); !ok || again.Severity != "" {
 		t.Errorf("cached lookup = %+v %v", again, ok)
 	}
-	// and Enrich keeps reading the lookup's entry as before
+	// The lookup leaves Enrich's own entry as it was.
 	v = &Vulnerability{ID: "GO-2026-0010", Severity: "UNKNOWN"}
 	e.Enrich(context.Background(), v)
-	if v.SeveritySource != "unscored" {
-		t.Errorf("Enrich after the lookup = %+v", v)
+	if v.Severity != "CRITICAL" || v.SeverityAlias != "GHSA-ffff-gggg-hhhh" {
+		t.Errorf("Enrich after the lookup = %+v, want its own cached answer", v)
 	}
 }
 
@@ -232,8 +232,8 @@ func TestLookupAdvisory_AnswerWithoutItsRecordIsNotServed(t *testing.T) {
 	rt, _ := osvRecords(t, map[string]string{"GO-2026-0011": `{"id":"GO-2026-0011"}`}, http.StatusOK)
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	e := newEnricherWithTransport(t, rt, "", func() time.Time { return now })
-	entry := `{"version":2,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv","by_id":true}}`
-	if err := os.WriteFile(filepath.Join(e.cacheDir, "GO-2026-0011.json"), []byte(entry), 0o600); err != nil {
+	entry := `{"version":2,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv"}}`
+	if err := os.WriteFile(filepath.Join(e.cacheDir, "id-GO-2026-0011.json"), []byte(entry), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0011"); a.Severity == "HIGH" && a.Cached {
