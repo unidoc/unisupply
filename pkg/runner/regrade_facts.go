@@ -18,7 +18,8 @@ type factReader struct {
 	policy   facts.Policy
 	date     time.Time
 	analysed time.Time
-	// ownOnly writes only what the grade looked up itself (Options.StoreOwnLookupsOnly)
+	// ownOnly makes the grade write only what it looked up itself: set by Options.StoreOwnLookupsOnly and for every analysis
+	// made without the advisory lookups.
 	ownOnly bool
 }
 

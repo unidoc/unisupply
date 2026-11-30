@@ -297,6 +297,25 @@ estimated (`C*`) when it rests on that estimate. Only the label differs; the tex
 advisories in a separate Data-quality note. Unscored advisories are rechecked
 after one hour.
 
+**A lookup by ID alone.** `VulnEnricher.LookupAdvisory` resolves an advisory in
+the same order, from its ID only: the aliases it follows in steps 2 to 4 are
+those of OSV's own record of the ID, not any the caller passes. Unlike the
+scan's lookup, a 404 on the ID's own OSV record, or an answer that is the
+record of another ID, is a failed lookup (cached like one), not an answer. Its
+answers are kept in their own cache files (`id-<ID>.json`), with OSV's aliases,
+so a cache hit has them too, and the scan's cache entries are neither read nor
+changed by it. Cache entries are written atomically (a temporary file renamed
+into place). `VulnEnricher.CachedAdvisory` gives the same answer from the cache
+alone, without a request, and `scanner.ValidVulnID` says whether an ID may be
+looked up. The answer (`scanner.AdvisoryAnswer`) carries the time of the
+lookup, which a cached answer keeps. This is what `runner.Grade` uses when the
+lookups are made at grade time (see "Advisory lookups in a grade" in
+`docs/grading.md`). With `runner.Options.SkipAdvisoryLookups`
+(`VulnScanOptions.SkipAdvisoryLookups`) the scan makes none of the lookups on
+this page, and returns every finding without a severity, a severity source, an
+enrichment state, EPSS or known-exploited fields
+(`scanner.ClearAdvisoryAnswer`).
+
 **NVD pacing and retries.** NVD lookups are paced process-wide: at most 5
 requests per 30 seconds without a key (one every 6.2 s) and 50 with one (one
 every 0.7 s). A request answered 429, 403 or 5xx, or lost to a network error, is
@@ -407,7 +426,10 @@ Every CVE is enriched with two real-world exploitation signals:
 
 Both are keyed by CVE ID: for `GO-*`/`GHSA-*` vulns the first `CVE-*` alias
 is used. Vulnerabilities without a CVE alias (common for fresh Go advisories)
-have no threat-intel data — that is expected, not an error.
+have no threat-intel data — that is expected, not an error. When the lookups are
+made at grade time, the CVE is the one in OSV's record of the advisory or in
+the stored fact, and the catalog is loaded by the grade (see "Advisory lookups
+in a grade" in `docs/grading.md`).
 
 **Field-presence semantics.** `epss_score` absent means EPSS has no score for
 that CVE (a normal gap — EPSS does not score every CVE), the lookup failed, or

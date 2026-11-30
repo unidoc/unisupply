@@ -9,6 +9,33 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### New Features
 
+#### The advisory lookups can be made at grade time
+
+- **`runner.Options.SkipAdvisoryLookups`** makes `Analyse` (and `Run`) leave out the advisory lookups: no request goes to OSV,
+  NVD, GitHub's advisory API, CISA or FIRST, and no finding carries a severity, a severity source, an enrichment state, EPSS or
+  known-exploited fields. The analysis says so with `advisory_lookups: "skipped"` and **`schema_version` 2**. `runner.Grade`
+  reads versions 1 and 2 and always looks a version 2 analysis's advisories up; an older unisupply refuses it ("analyse
+  again"). In `--called-pass auto` the called pass runs more often for such an analysis, since its test sees no severity. It is
+  for a host that grades an analysis it did not make, or made earlier.
+- **`runner.Options.GradeAdvisoryLookups`** makes `Grade` look up again the severities and known-exploited statuses a version 1
+  analysis failed to get. **`runner.Options.MaxAdvisoryLookups`** caps the advisories one grade sends a lookup request for
+  (zero or less means 200); a fresh fact or a cached answer takes no slot, so a large analysis converges over grades. The
+  lookups have 5 minutes, or half the caller's remaining time. Each answer is written to the facts store stamped with when it
+  was looked up, and never replaces a newer fact.
+- **`runner.Options.StoreOwnLookupsOnly`** makes `Grade` write to the facts store only what it learned from a source itself: its
+  advisory answers, the fix dates that are the module proxy's and the module statuses. The grade of a version 2 analysis writes
+  by the same rules whatever the option says.
+- **`scanner.VulnEnricher.LookupAdvisory`** looks an advisory up by its ID alone, following the aliases of OSV's own record of
+  the ID; a 404 on that record, or a record of another ID, is a failed lookup. Its answers (`scanner.AdvisoryAnswer`) are kept
+  in their own cache files. **`VulnEnricher.CachedAdvisory`** gives the same answer from the cache alone,
+  **`scanner.ValidVulnID`** says whether an ID may be looked up, and **`scanner.ClearAdvisoryAnswer`** removes a finding's
+  advisory answers. `VulnScanOptions.SkipAdvisoryLookups` is the scanner's side of the option. The enricher's cache entries are
+  now written atomically.
+- **`grade.rows[].severity_unknown`** lists, sorted, the advisories of a row whose severity lookup failed. When one of them could
+  change the letter the grade is Pending on `severity_lookup`, as before; otherwise the letter stands and the list says which
+  severities it was given without. It is set with or without the new options and changes no letter or score. In Go:
+  `grade.RowResult.SeverityUnknown`. See "Advisory lookups in a grade" in `docs/grading.md`.
+
 #### Each finding says whether its call path was checked
 
 - **`call_path_checked`** (bool, on every finding) says whether govulncheck's called pass covered it: `true` means the tier
