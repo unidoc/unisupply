@@ -22,7 +22,8 @@ import (
 )
 
 // AnalysisSchemaVersion is the version of the Analysis JSON. It changes when a stored analysis can no longer be read by the
-// code that grades it; a reader that finds another value must analyse again.
+// code that grades it; a reader that finds another value must analyse again. Version 2 is an analysis made without the
+// advisory lookups (Options.SkipAdvisoryLookups); Grade reads versions 1 and 2.
 const AnalysisSchemaVersion = 1
 
 // AdvisoryLookupsSkipped is Analysis.AdvisoryLookups for an analysis made with Options.SkipAdvisoryLookups.
@@ -43,7 +44,8 @@ type Analysis struct {
 	SchemaVersion int `json:"schema_version"`
 	// AdvisoryLookups is "skipped" when the analysis was made without the advisory lookups (Options.SkipAdvisoryLookups):
 	// its findings carry no severity, severity source, enrichment state, EPSS or known-exploited status, its SchemaVersion
-	// is 2, and Grade looks them up. Empty means they were made, as in every analysis before the field existed.
+	// is 2, and Grade looks them up. Either mark says the analysis was made without the lookups, and a reader may check
+	// either. Empty means they were made, as in every analysis before the field existed.
 	AdvisoryLookups string `json:"advisory_lookups,omitempty"`
 	// Identity is everything the analysis depends on; Identity.Key() is its key in a store.
 	Identity Identity `json:"identity"`
@@ -112,7 +114,8 @@ type Identity struct {
 }
 
 // Key is the identity as one string: the hex SHA-256 of every field that decides what the analysis contains. Two analyses with
-// the same key are interchangeable.
+// the same key are interchangeable once graded; AdvisoryLookups says whether the advisory facts are in the analysis or
+// looked up by Grade.
 func (i Identity) Key() string {
 	h := sha256.New()
 	for _, f := range []string{
@@ -383,7 +386,7 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 		an.Interrupted = ctx.Err() != nil
 	}
 	if opts.SkipAdvisoryLookups {
-		// the scanner returns them cleared; clearing here too keeps the promise whatever scanned the code
+		// An analysis made by any scanner, including a stubbed one, must not carry advisory answers when the lookups were skipped.
 		for _, list := range an.Vulns {
 			for i := range list {
 				scanner.ClearAdvisoryAnswer(&list[i])
