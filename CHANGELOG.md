@@ -19,7 +19,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   for a host that grades an analysis it did not make, or made earlier.
 - **`runner.Options.GradeAdvisoryLookups`** makes `Grade` look up again the severities and known-exploited statuses a version 1
   analysis failed to get. **`runner.Options.MaxAdvisoryLookups`** caps the advisories one grade sends a lookup request for
-  (zero or less means 200); a fresh fact or a cached answer takes no slot, so a large analysis converges over grades. The
+  (zero or less means 200); a fresh fact or a cached answer takes no slot, and each grade starts its pass over the advisories at
+  a random place, so a large analysis converges over grades and advisories that keep failing cannot starve the rest. The
   lookups have 5 minutes, or half the caller's remaining time. Each answer is written to the facts store stamped with when it
   was looked up, and never replaces a newer fact.
 - **`runner.Options.StoreOwnLookupsOnly`** makes `Grade` write to the facts store only what it learned from a source itself: its
@@ -29,8 +30,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the ID; a 404 on that record, or a record of another ID, is a failed lookup. Its answers (`scanner.AdvisoryAnswer`) are kept
   in their own cache files. **`VulnEnricher.CachedAdvisory`** gives the same answer from the cache alone,
   **`scanner.ValidVulnID`** says whether an ID may be looked up, and **`scanner.ClearAdvisoryAnswer`** removes a finding's
-  advisory answers. `VulnScanOptions.SkipAdvisoryLookups` is the scanner's side of the option. The enricher's cache entries are
-  now written atomically.
+  advisory answers. `VulnScanOptions.SkipAdvisoryLookups` is the scanner's side of the option. The enricher's cache entries, the
+  alias entries included, are now written atomically. A lookup by ID that finds no record of the ID, or a record of another ID,
+  is cached for a day; a lookup cut off by its context is not cached.
 - **`grade.rows[].severity_unknown`** lists, sorted, the advisories of a row whose severity lookup failed. When one of them could
   change the letter the grade is Pending on `severity_lookup`, as before; otherwise the letter stands and the list says which
   severities it was given without. It is set with or without the new options and changes no letter or score. In Go:

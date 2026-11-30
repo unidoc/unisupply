@@ -301,11 +301,13 @@ after one hour.
 the same order, from its ID only: the aliases it follows in steps 2 to 4 are
 those of OSV's own record of the ID, not any the caller passes. Unlike the
 scan's lookup, a 404 on the ID's own OSV record, or an answer that is the
-record of another ID, is a failed lookup (cached like one), not an answer. Its
+record of another ID, is a failed lookup, not an answer; it is cached for a
+day, like an answer, since it does not change from one hour to the next. Its
 answers are kept in their own cache files (`id-<ID>.json`), with OSV's aliases,
 so a cache hit has them too, and the scan's cache entries are neither read nor
-changed by it. Cache entries are written atomically (a temporary file renamed
-into place). `VulnEnricher.CachedAdvisory` gives the same answer from the cache
+changed by it. Every cache entry, the alias entries included, is written
+atomically (a temporary file renamed into place), and a lookup cut off by its
+context (the caller's deadline) is not cached. `VulnEnricher.CachedAdvisory` gives the same answer from the cache
 alone, without a request, and `scanner.ValidVulnID` says whether an ID may be
 looked up. The answer (`scanner.AdvisoryAnswer`) carries the time of the
 lookup, which a cached answer keeps. This is what `runner.Grade` uses when the
