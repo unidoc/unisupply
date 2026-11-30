@@ -105,17 +105,20 @@ func TestLookupAdvisory_UnscoredFailedAndMalformed(t *testing.T) {
 	if v.SeveritySource != "unscored" || v.EnrichmentFailed || asked["/v1/vulns/GO-2026-0404"] != 2 {
 		t.Errorf("Enrich after a 404 lookup = %+v after %v (it asks again and keeps its own rule)", v, asked)
 	}
-	// and an unscored entry Enrich wrote for a 404 is a failed lookup for LookupAdvisory, from the cache
+	// and an unscored entry Enrich wrote for a 404 is not read by LookupAdvisory: it asks again and fails on the 404
 	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0404")
-	if !a.Failed || !a.Cached || asked["/v1/vulns/GO-2026-0404"] != 2 {
+	if !a.Failed || a.Cached || asked["/v1/vulns/GO-2026-0404"] != 3 {
 		t.Errorf("lookup after Enrich = %+v after %v", a, asked)
 	}
 
 	down, downAsked := osvRecords(t, nil, http.StatusServiceUnavailable)
 	e = newEnricherWithTransport(t, down, "", nil)
 	a, _ = e.LookupAdvisory(context.Background(), "GO-2026-0503")
-	if !a.Failed || a.Source != "none" || a.Record || a.Cached || len(a.Errors) == 0 {
+	if !a.Failed || a.Source != "none" || a.Record || a.Cached || len(a.Errors) == 0 || strings.Contains(a.Errors[0], otherRecordReason) {
 		t.Errorf("503 answer = %+v", a)
+	}
+	if again, _ := e.LookupAdvisory(context.Background(), "GO-2026-0503"); again.Cached && strings.Contains(again.Errors[0], otherRecordReason) {
+		t.Errorf("503 was cached as a record of another advisory: %+v", again)
 	}
 
 	n := len(downAsked)
@@ -149,7 +152,7 @@ func TestLookupAdvisory_RecordOfAnotherIDFails(t *testing.T) {
 	if v.Severity != "HIGH" {
 		t.Errorf("Enrich = %+v, want the record's severity as before", v)
 	}
-	if a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0006"); !a.Failed || !a.Cached || a.Severity != "" {
+	if a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0006"); !a.Failed || a.Cached || a.Severity != "" {
 		t.Errorf("lookup after Enrich cached another ID's record = %+v", a)
 	}
 }
@@ -188,5 +191,52 @@ func TestLookupAdvisory_OldCacheEntryIsAMiss(t *testing.T) {
 	a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0004")
 	if asked["/v1/vulns/GO-2026-0004"] != 1 || a.Severity != "LOW" || a.CVE() != "CVE-2026-4444" {
 		t.Errorf("answer = %+v after %v", a, asked)
+	}
+}
+
+// An entry Enrich wrote may rest on aliases the caller supplied, so a lookup by ID does not serve it: it asks OSV, and
+// follows only the aliases of OSV's own record.
+func TestLookupAdvisory_EnrichEntryIsAMiss(t *testing.T) {
+	rt, asked := osvRecords(t, map[string]string{
+		"GO-2026-0010":        `{"id":"GO-2026-0010"}`,
+		"GHSA-ffff-gggg-hhhh": `{"id":"GHSA-ffff-gggg-hhhh","database_specific":{"severity":"CRITICAL"}}`,
+	}, http.StatusOK)
+	e := newEnricherWithTransport(t, rt, "", nil)
+
+	v := &Vulnerability{ID: "GO-2026-0010", Severity: "UNKNOWN", Aliases: []string{"GHSA-ffff-gggg-hhhh"}}
+	e.Enrich(context.Background(), v)
+	if v.Severity != "CRITICAL" {
+		t.Fatalf("Enrich = %+v", v)
+	}
+	if a, ok := e.CachedAdvisory("GO-2026-0010"); ok || a.Severity != "" {
+		t.Errorf("CachedAdvisory served an entry Enrich wrote: %+v", a)
+	}
+	n := asked["/v1/vulns/GO-2026-0010"]
+	a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0010")
+	if a.Severity != "" || a.Cached || a.Source != "unscored" || asked["/v1/vulns/GO-2026-0010"] != n+1 {
+		t.Errorf("LookupAdvisory served an entry Enrich wrote: %+v after %v", a, asked)
+	}
+	if again, ok := e.CachedAdvisory("GO-2026-0010"); !ok || again.Severity != "" {
+		t.Errorf("cached lookup = %+v %v", again, ok)
+	}
+	// and Enrich keeps reading the lookup's entry as before
+	v = &Vulnerability{ID: "GO-2026-0010", Severity: "UNKNOWN"}
+	e.Enrich(context.Background(), v)
+	if v.SeveritySource != "unscored" {
+		t.Errorf("Enrich after the lookup = %+v", v)
+	}
+}
+
+// An entry holding an answer must say OSV's record of this very ID gave it.
+func TestLookupAdvisory_AnswerWithoutItsRecordIsNotServed(t *testing.T) {
+	rt, _ := osvRecords(t, map[string]string{"GO-2026-0011": `{"id":"GO-2026-0011"}`}, http.StatusOK)
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	e := newEnricherWithTransport(t, rt, "", func() time.Time { return now })
+	entry := `{"version":2,"fetched_at":"2026-03-01T12:00:00Z","result":{"severity":"HIGH","source":"osv","by_id":true}}`
+	if err := os.WriteFile(filepath.Join(e.cacheDir, "GO-2026-0011.json"), []byte(entry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := e.LookupAdvisory(context.Background(), "GO-2026-0011"); a.Severity == "HIGH" && a.Cached {
+		t.Errorf("served an answer with no record of the ID: %+v", a)
 	}
 }
