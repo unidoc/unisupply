@@ -13,16 +13,14 @@ import (
 	"github.com/unidoc/unisupply/pkg/scanner"
 )
 
-const (
-	// defaultMaxAdvisoryLookups is the number of distinct advisories one grade looks up when Options.MaxAdvisoryLookups is
-	// zero.
-	defaultMaxAdvisoryLookups = 200
+// defaultMaxAdvisoryLookups is the number of distinct advisories one grade looks up when Options.MaxAdvisoryLookups is zero
+// or less.
+const defaultMaxAdvisoryLookups = 200
 
-	// advisoryStageTimeout bounds the grade's advisory lookups. The enricher's own budget (scanner.DefaultEnrichBudget)
-	// bounds only the waiting on NVD's pacing and retries; this bounds the requests to OSV, NVD, GitHub and the catalogs too.
-	// A caller's deadline can make it shorter (stageTimeout).
-	advisoryStageTimeout = 5 * time.Minute
-)
+// advisoryStageTimeout bounds the grade's advisory lookups. The enricher's own budget (scanner.DefaultEnrichBudget) bounds
+// only the waiting on NVD's pacing and retries; this bounds the requests to OSV, NVD, GitHub and the catalogs too. A
+// caller's deadline can make it shorter (stageTimeout). Tests shorten it.
+var advisoryStageTimeout = 5 * time.Minute
 
 // stageTimeout is advisoryStageTimeout, or half the time left before the caller's deadline when that is earlier, so the rest
 // of the grade keeps time.
@@ -69,6 +67,11 @@ type advisoryStage struct {
 	kev       scanner.KEVCatalog
 
 	failed int // lookups that gave no answer, for the warning
+
+	// set by run
+	left   int               // the slots of the cap not yet taken
+	cves   map[string]string // the CVE of each advisory as the grade knows it (OSV's record or the fact's aliases)
+	stored map[string]bool   // the IDs whose answer the stage stored
 }
 
 // newAdvisoryStage is the stage for an analysis graded with opts. It builds the sources only when it will look anything up.
@@ -83,114 +86,164 @@ func newAdvisoryStage(an *Analysis, fr *factReader, opts *Options, githubToken s
 	return s
 }
 
-// run sets the findings' severity and known-exploited status by the rules above, and EPSS for a skipped analysis. A version 1
-// analysis graded without GradeAdvisoryLookups is left as it is, with no lookup and no store call. The cap counts the IDs
-// that cost a lookup request: one a fresh fact answers, one answered from the enricher's cache (no request is made) and a
-// malformed one take no slot, so an analysis with more advisories than the cap converges over grades, with or without a
-// store, and advisories that keep failing cannot starve the rest. An ID past the cap is a failed lookup.
-func (s *advisoryStage) run(ctx context.Context, vulns map[string][]scanner.Vulnerability) {
+// run sets the findings' severity and known-exploited status by the rules above, and EPSS for a skipped analysis, and returns
+// the IDs whose answer it stored. A version 1 analysis graded without GradeAdvisoryLookups is left as it is, with no lookup
+// and no store call. The cap counts the IDs that cost a lookup request: one a fresh fact answers, one answered from the
+// enricher's cache (no request is made) and a malformed one take no slot, so an analysis with more advisories than the cap
+// converges over grades, with or without a store, and advisories that keep failing cannot starve the rest. An ID past the
+// cap is a failed lookup.
+func (s *advisoryStage) run(ctx context.Context, vulns map[string][]scanner.Vulnerability) (stored map[string]bool) {
 	if !s.skipped && !s.again {
-		return
+		return nil
 	}
 	// The stage's own deadline bounds the requests to the sources (lookups, the catalog, EPSS); the facts store is read and
 	// written with the caller's context, so a store that honours its context still answers past the stage's deadline.
 	stageCtx, cancel := context.WithTimeout(ctx, stageTimeout(ctx))
 	defer cancel()
 
+	byID := s.collect(vulns)
+	s.left, s.cves, s.stored = s.limit, map[string]string{}, map[string]bool{}
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		s.advise(ctx, stageCtx, id, byID[id])
+	}
+	if s.skipped {
+		s.setEPSS(stageCtx, byID, s.cves)
+	}
+	if s.failed > 0 {
+		progress.From(ctx).Warn("the severity of %d advisories could not be looked up; a later grade asks again", s.failed)
+	}
+	return s.stored
+}
+
+// collect groups the findings by advisory ID, in the order of their modules. A skipped analysis's findings are cleared first:
+// whatever such an analysis says of an advisory is not its word, as it was not looked up.
+func (s *advisoryStage) collect(vulns map[string][]scanner.Vulnerability) map[string][]*scanner.Vulnerability {
 	byID := map[string][]*scanner.Vulnerability{}
 	for _, path := range slices.Sorted(maps.Keys(vulns)) {
 		list := vulns[path]
 		for i := range list {
 			v := &list[i]
 			if s.skipped {
-				// whatever a skipped analysis says of an advisory is not its word: it was not looked up
 				scanner.ClearAdvisoryAnswer(v)
 			}
 			byID[v.ID] = append(byID[v.ID], v)
 		}
 	}
-	// cves is the CVE of each advisory as the grade knows it (OSV's record or the fact's aliases)
-	cves := map[string]string{}
-	left := s.limit
-	for _, id := range slices.Sorted(maps.Keys(byID)) {
-		sevFs, kevFs := s.targets(byID[id])
-		if len(sevFs) == 0 && len(kevFs) == 0 {
-			continue // a version 1 finding with nothing to look up: no slot
+	return byID
+}
+
+// advise sets the copies of one advisory's finding: from the fresh fact, from the catalog alone, or from a lookup, whose
+// answer it stores.
+func (s *advisoryStage) advise(ctx, stageCtx context.Context, id string, fs []*scanner.Vulnerability) {
+	sevFs, kevFs := s.targets(fs)
+	if len(sevFs) == 0 && len(kevFs) == 0 {
+		return // a version 1 finding with nothing to look up: no slot
+	}
+	if !scanner.ValidVulnID(id) {
+		setLookupFailed(sevFs, []string{"severity lookup failed for " + id + "; severity remains UNKNOWN (malformed ID)"})
+		if len(sevFs) > 0 {
+			s.failed++
 		}
-		if !scanner.ValidVulnID(id) {
-			setLookupFailed(sevFs, []string{"severity lookup failed for " + id + "; severity remains UNKNOWN (malformed ID)"})
-			s.failed += min(len(sevFs), 1)
-			continue
+		return
+	}
+	fact := s.fr.advisory(ctx, id)
+	if fact != nil {
+		s.cves[id] = scanner.CVEAlias(&scanner.Vulnerability{ID: id, Aliases: fact.Aliases})
+		if s.skipped {
+			setAliases(fs, fact.Aliases)
 		}
-		fact := s.fr.advisory(ctx, id)
-		if fact != nil {
-			cves[id] = scanner.CVEAlias(&scanner.Vulnerability{ID: id, Aliases: fact.Aliases})
-			if s.skipped {
-				setAliases(byID[id], fact.Aliases)
-			}
-		}
-		sev, kev := s.plan(len(sevFs) > 0, len(kevFs) > 0, fact)
-		if sev == fromFact {
-			setSeverityFromFact(sevFs, fact)
-		}
-		if kev == fromFact {
-			setKEVFromFact(kevFs, fact)
-		}
-		if sev != fromLookup && kev != fromLookup {
-			continue
-		}
-		if sev != fromLookup && cves[id] != "" {
-			// only the known-exploited status is missing and the fact names the CVE: the catalog alone answers, no lookup
-			if cat := s.catalog(stageCtx); cat.Entries != nil {
-				setKEV(kevFs, cat, cves[id])
-			}
-			continue
-		}
-		// an answer in the enricher's cache costs no request, so it needs no slot and is taken past the cap too
-		ans, hit := s.enricher.CachedAdvisory(id)
-		if !hit {
-			if offline.Enabled() || stageCtx.Err() != nil || left == 0 {
-				// no request, and no failure left in the enricher's cache for the next grade
-				if sev == fromLookup {
-					setLookupFailed(sevFs, notLookedUp(id, left == 0 && !offline.Enabled() && stageCtx.Err() == nil, s.limit))
-					s.failed++
-				}
-				continue
-			}
-			left--
-			ans, _ = s.enricher.LookupAdvisory(stageCtx, id)
-			if ans.Cached {
-				left++ // the cache answered after all (another grade wrote it): no request was made
-			}
-		}
-		cat := s.catalog(stageCtx)
-		cve := ans.CVE()
-		if ans.Record {
-			cves[id] = cve
-			if s.skipped {
-				setAliases(byID[id], ans.Aliases)
-			}
-		}
+	}
+	sev, kev := s.plan(len(sevFs) > 0, len(kevFs) > 0, fact)
+	if sev == fromFact {
+		setSeverityFromFact(sevFs, fact)
+	}
+	if kev == fromFact {
+		setKEVFromFact(kevFs, fact)
+	}
+	if sev != fromLookup && kev != fromLookup {
+		return
+	}
+	if sev != fromLookup && s.kevFromCatalog(stageCtx, id, kevFs) {
+		return
+	}
+	ans, why := s.lookup(stageCtx, id)
+	if why != nil {
+		// no request, and no failure left in the enricher's cache for the next grade
 		if sev == fromLookup {
-			setSeverityFromAnswer(sevFs, &ans)
+			setLookupFailed(sevFs, why)
+			s.failed++
 		}
-		if kev == fromLookup && cat.Entries != nil && cve != "" {
-			setKEV(kevFs, cat, cve)
+		return
+	}
+	cat := s.catalog(stageCtx)
+	cve := ans.CVE()
+	if ans.Record {
+		s.cves[id] = cve
+		if s.skipped {
+			setAliases(fs, ans.Aliases)
 		}
-		if ans.Failed {
-			if sev == fromLookup {
-				s.failed++
-			}
-			continue
+	}
+	if sev == fromLookup {
+		setSeverityFromAnswer(sevFs, &ans)
+	}
+	if kev == fromLookup && cat.Entries != nil && cve != "" {
+		setKEV(kevFs, cat, cve)
+	}
+	if ans.Failed {
+		if sev == fromLookup {
+			s.failed++
 		}
-		s.store(ctx, &ans, cat, cve, fact)
+		return
+	}
+	s.store(ctx, &ans, cat, cve, fact)
+}
+
+// kevFromCatalog answers a need for the known-exploited status alone from the catalog, with no lookup, when the grade knows
+// the CVE: the fact's, or, for a version 1 analysis, each finding's own CVE alias (the analysis's word, which targets
+// requires). A skipped analysis's own aliases never decide it. It is false when a lookup is needed to learn the CVE.
+func (s *advisoryStage) kevFromCatalog(ctx context.Context, id string, fs []*scanner.Vulnerability) bool {
+	if cve := s.cves[id]; cve != "" {
+		if cat := s.catalog(ctx); cat.Entries != nil {
+			setKEV(fs, cat, cve)
+		}
+		return true
 	}
 	if s.skipped {
-		s.setEPSS(stageCtx, byID, cves)
+		return false
 	}
-	if s.failed > 0 {
-		progress.From(ctx).Warn("the severity of %d advisories could not be looked up; a later grade asks again", s.failed)
+	for _, v := range fs {
+		if scanner.CVEAlias(v) == "" {
+			return false
+		}
 	}
+	if cat := s.catalog(ctx); cat.Entries != nil {
+		for _, v := range fs {
+			setKEV([]*scanner.Vulnerability{v}, cat, scanner.CVEAlias(v))
+		}
+	}
+	return true
+}
+
+// lookup is the enricher's answer for id. An answer in its cache costs no request, so it needs no slot and is taken past the
+// cap, offline and past the deadline too. Otherwise a request takes a slot of the cap, given back when the cache answered
+// after all (another grade wrote it). why is the failure of a lookup that was not made (offline, past the deadline or past
+// the cap), and nil when there is an answer.
+func (s *advisoryStage) lookup(ctx context.Context, id string) (ans scanner.AdvisoryAnswer, why []string) {
+	if ans, hit := s.enricher.CachedAdvisory(id); hit {
+		return ans, nil
+	}
+	switch {
+	case offline.Enabled() || ctx.Err() != nil:
+		return ans, notLookedUp(id, false, s.limit)
+	case s.left == 0:
+		return ans, notLookedUp(id, true, s.limit)
+	}
+	s.left--
+	ans, _ = s.enricher.LookupAdvisory(ctx, id)
+	if ans.Cached {
+		s.left++
+	}
+	return ans, nil
 }
 
 // targets are the copies of one advisory's finding (one a module) whose severity, and whose known-exploited status, the stage
@@ -276,8 +329,9 @@ func (s *advisoryStage) kevStaleSince() time.Time {
 }
 
 // store writes one answer, stamped with when it was looked up (an answer from the enricher's cache keeps the time of the
-// lookup behind it, so it is not fresh for longer than that lookup). A known-exploited status the stage could not read is
-// taken from the fact it replaces, so what could not be learned is not forgotten.
+// lookup behind it, so it is not fresh for longer than that lookup), unless the store already has a fact at least as new. A
+// known-exploited status the stage could not read is taken from the fact it replaces, so what could not be learned is not
+// forgotten.
 func (s *advisoryStage) store(ctx context.Context, ans *scanner.AdvisoryAnswer, cat scanner.KEVCatalog, cve string, old *facts.Advisory) {
 	if !s.fr.active() {
 		return
@@ -286,6 +340,11 @@ func (s *advisoryStage) store(ctx context.Context, ans *scanner.AdvisoryAnswer, 
 		PublishedAt: ans.PublishedAt, FetchedAt: ans.FetchedAt.UTC()}
 	if ans.FetchedAt.IsZero() {
 		adv.FetchedAt = s.now().UTC()
+	}
+	s.stored[ans.ID] = true
+	// an answer older than what the store has, fresh or not (an answer from the enricher's cache), does not replace it
+	if cur, ok, err := s.fr.store.GetAdvisory(ctx, ans.ID); err == nil && ok && !cur.FetchedAt.Before(adv.FetchedAt) {
+		return
 	}
 	switch {
 	case cat.Entries != nil && cve != "":

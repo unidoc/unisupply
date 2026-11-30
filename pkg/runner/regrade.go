@@ -107,19 +107,20 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 	// the fix dates. An analysis made without the lookups has no word of its own to apply or store.
 	stage := newAdvisoryStage(an, fr, opts, githubToken)
 	kevStale := kevStaleSince(&scanInfo)
+	public := publicVulns(vulns, private)
 	if !stage.skipped {
-		fr.applyAdvisories(ctx, publicVulns(vulns, private))
+		fr.applyAdvisories(ctx, public)
 	}
-	stage.run(ctx, publicVulns(vulns, private))
+	stored := stage.run(ctx, public)
 	stage.markPrivate(vulns, private)
 	if stage.skipped {
 		kevStale = stage.kevStaleSince()
 	}
 	// The date each fix was released (from the module proxy), so a finding can say whether it is inside the response
 	// window. Best effort: a failed lookup leaves the advisory's own date, or none.
-	resolveFixes(ctx, fr, fixOpts, publicVulns(vulns, private))
+	resolveFixes(ctx, fr, fixOpts, public)
 	if !stage.skipped {
-		fr.storeAdvisories(ctx, publicVulns(vulns, private))
+		fr.storeAdvisories(ctx, public, stored)
 	}
 
 	if len(graph.Dependencies) == 0 {

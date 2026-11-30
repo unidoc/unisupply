@@ -139,7 +139,7 @@ type Options struct {
 	GradeAdvisoryLookups bool
 
 	// MaxAdvisoryLookups is the number of distinct advisories one grade may look up; the rest are failed lookups, looked up
-	// by a later grade. Zero means 200.
+	// by a later grade. Zero or less means 200.
 	MaxAdvisoryLookups int
 
 	// Now pins scanStart for deterministic scoring (all scanner age/activity

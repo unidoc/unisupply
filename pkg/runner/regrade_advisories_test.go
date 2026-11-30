@@ -679,9 +679,12 @@ func TestGrade_SkippedAnalysisKEVStalenessIsTheGrades(t *testing.T) {
 	}
 }
 
-// With a caller's deadline shorter than the stage's 5 minutes, the stage takes at most half the time left: it stops, the
-// advisories not yet asked are failed lookups without a request, and the grade still completes.
-func TestGrade_StageStopsAtHalfTheCallersTime(t *testing.T) {
+// Past the stage's deadline the advisories not yet asked are failed lookups without a request, a fresh fact read with the
+// caller's context still answers, and the grade completes.
+func TestGrade_StageStopsAtItsDeadline(t *testing.T) {
+	prev := advisoryStageTimeout
+	t.Cleanup(func() { advisoryStageTimeout = prev })
+	advisoryStageTimeout = 200 * time.Millisecond
 	h := stubAdvisorySources(t, map[string]string{
 		"GO-2025-0021": osvRecord("GO-2025-0021", "LOW"),
 		"GO-2025-0022": osvRecord("GO-2025-0022", "LOW"),
@@ -695,15 +698,11 @@ func TestGrade_StageStopsAtHalfTheCallersTime(t *testing.T) {
 	// stage's deadline, with the caller's context, which is still alive
 	store := ctxStore{lookupStore(t)}
 	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: "GO-2025-0023", Severity: "HIGH", SeveritySource: "osv", KEVChecked: true, FetchedAt: gradeDate})
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	start := time.Now()
 	res, err := Grade(ctx, an, store, gradeDate, Options{Timeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if took := time.Since(start); took > 3500*time.Millisecond {
-		t.Errorf("the grade took %v: the stage did not stop at half the caller's 4 s", took)
 	}
 	if h.asked("GO-2025-0022") != 0 {
 		t.Error("an advisory was asked after the stage's deadline")
@@ -756,12 +755,12 @@ func TestGrade_CachedAnswersArePastTheCap(t *testing.T) {
 	}
 }
 
-// A version 1 finding with a known severity whose known-exploited status was not checked is looked up for its KEV status. The
-// finding keeps the analysis's severity (the table's "severity known, no fresh fact" row), with or without a store; the answer
-// is stored whole, so a later grade reads it as a fact newer than the analysis.
-func TestGrade_KEVOnlyLookupOfAVersion1Finding(t *testing.T) {
+// A version 1 finding with a known severity whose known-exploited status was not checked gets it from the catalog by its own
+// CVE alias, with no lookup. The finding keeps the analysis's severity (the table's "severity known, no fresh fact" row),
+// with or without a store, and the analysis's word, now checked, is what is stored.
+func TestGrade_KEVOnlyCheckOfAVersion1Finding(t *testing.T) {
 	const id = "GO-2025-0014"
-	stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW", "CVE-2025-0014")}, nil, "CVE-2025-0014")
+	h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW", "CVE-2025-0014")}, nil, "CVE-2025-0014")
 	store := lookupStore(t)
 	an := lookupAnalysis(1, gradeDate.Add(-time.Hour), scanner.Vulnerability{ID: id, Aliases: []string{"CVE-2025-0014"}, Severity: "HIGH",
 		SeveritySource: "osv", Reachability: "called", EnrichmentAttempted: true})
@@ -769,10 +768,10 @@ func TestGrade_KEVOnlyLookupOfAVersion1Finding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v := gradedVuln(t, res, id); !v.KEVChecked || !v.InKEV || v.Severity != "HIGH" {
-		t.Errorf("finding = %+v", v)
+	if v := gradedVuln(t, res, id); !v.KEVChecked || !v.InKEV || v.Severity != "HIGH" || h.asked(id) != 0 {
+		t.Errorf("finding = %+v after %d requests", v, h.asked(id))
 	}
-	if a, ok, _ := store.GetAdvisory(context.Background(), id); !ok || !a.KEVChecked || !a.InKEV || a.Severity != "LOW" {
+	if a, ok, _ := store.GetAdvisory(context.Background(), id); !ok || !a.KEVChecked || !a.InKEV || a.Severity != "HIGH" {
 		t.Errorf("stored = %+v", a)
 	}
 	// without a store, the same
@@ -805,22 +804,7 @@ func TestGrade_StoredAnswerKeepsWhenItWasLookedUp(t *testing.T) {
 	}
 	// the cache entry was written 23 hours ago
 	looked := time.Now().Add(-23 * time.Hour).UTC().Truncate(time.Second)
-	path := filepath.Join(h.cacheDir, "id-"+id+".json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var entry map[string]any
-	if err := json.Unmarshal(data, &entry); err != nil {
-		t.Fatal(err)
-	}
-	entry["fetched_at"] = looked.Format(time.RFC3339)
-	if data, err = json.Marshal(entry); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	ageCacheEntry(t, h.cacheDir, id, looked)
 
 	store := lookupStore(t)
 	if _, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second}); err != nil {
@@ -881,5 +865,100 @@ func TestGrade_Version1KEVCheckFromFacts(t *testing.T) {
 				t.Errorf("finding = %+v after %d requests", v, h.asked(id))
 			}
 		})
+	}
+}
+
+// ageCacheEntry dates the enricher's cache entry of a lookup by ID at.
+func ageCacheEntry(t *testing.T, dir, id string, at time.Time) {
+	t.Helper()
+	path := filepath.Join(dir, "id-"+id+".json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(data, &entry); err != nil {
+		t.Fatal(err)
+	}
+	entry["fetched_at"] = at.Format(time.RFC3339)
+	if data, err = json.Marshal(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An answer older than the fact the store already has does not replace it: a cached answer from two hours ago leaves a fact
+// written an hour ago as it was, though the finding takes the answer.
+func TestGrade_AnOlderAnswerDoesNotReplaceANewerFact(t *testing.T) {
+	const id = "GO-2025-0054"
+	h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW")}, nil)
+	h.cacheDir = t.TempDir()
+	an := lookupAnalysis(2, gradeDate, scanner.Vulnerability{ID: id, Reachability: "imported"})
+	if _, err := Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	ageCacheEntry(t, h.cacheDir, id, time.Now().Add(-2*time.Hour).UTC().Truncate(time.Second))
+	store := lookupStore(t)
+	written := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	// a fact without an answer (a failed lookup an analysis stored), so the grade looks the advisory up
+	_ = store.PutAdvisory(context.Background(), &facts.Advisory{ID: id, SeveritySource: "none", FetchedAt: written})
+	res, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); v.Severity != "LOW" || h.asked(id) != 1 {
+		t.Errorf("finding = %+v after %d requests", v, h.asked(id))
+	}
+	if a, _, _ := store.GetAdvisory(context.Background(), id); !a.FetchedAt.Equal(written) || a.SeveritySource != "none" {
+		t.Errorf("the newer fact was replaced: %+v", a)
+	}
+}
+
+// What the stage stored for a version 1 analysis is not written again as the analysis's word: an analysis ahead of the clock
+// would otherwise restamp the grade's answer with its own date.
+func TestGrade_StageAnswerIsNotRestampedByTheAnalysis(t *testing.T) {
+	const id = "GO-2025-0055"
+	stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW")}, nil)
+	store := lookupStore(t)
+	an := lookupAnalysis(1, time.Now().Add(24*time.Hour), failedLookup(id))
+	if _, err := Grade(context.Background(), an, store, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: true}); err != nil {
+		t.Fatal(err)
+	}
+	if a, ok, _ := store.GetAdvisory(context.Background(), id); !ok || a.Severity != "LOW" || a.FetchedAt.After(time.Now()) {
+		t.Errorf("stored = %+v, want the grade's answer stamped with its lookup", a)
+	}
+}
+
+// A version 1 finding's own CVE alias answers its known-exploited status from the catalog when no fact names one: no lookup.
+func TestGrade_Version1KEVFromTheFindingsCVE(t *testing.T) {
+	const id, cve = "GO-2025-0053", "CVE-2025-0053"
+	h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW", cve)}, nil, cve)
+	an := lookupAnalysis(1, gradeDate.Add(-time.Hour), scanner.Vulnerability{ID: id, Aliases: []string{cve}, Severity: "HIGH",
+		SeveritySource: "osv", Reachability: "imported", EnrichmentAttempted: true})
+	res, err := Grade(context.Background(), an, nil, gradeDate, Options{Timeout: time.Second, GradeAdvisoryLookups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := gradedVuln(t, res, id); !v.KEVChecked || !v.InKEV || v.Severity != "HIGH" || h.asked(id) != 0 {
+		t.Errorf("finding = %+v after %d requests", v, h.asked(id))
+	}
+}
+
+// stageTimeout is the stage's own bound, or half the time left on the caller's context when that is shorter.
+func TestStageTimeout(t *testing.T) {
+	if d := stageTimeout(context.Background()); d != advisoryStageTimeout {
+		t.Errorf("no deadline: %v", d)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if d := stageTimeout(ctx); d > 2*time.Second || d < time.Second {
+		t.Errorf("4 s left: %v, want about half", d)
+	}
+	long, cancelLong := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelLong()
+	if d := stageTimeout(long); d != advisoryStageTimeout {
+		t.Errorf("an hour left: %v", d)
 	}
 }

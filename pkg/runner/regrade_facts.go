@@ -126,8 +126,9 @@ func (fr *factReader) applyAdvisories(ctx context.Context, vulns map[string][]sc
 }
 
 // storeAdvisories writes what the analysis knows of each advisory, as of the time it was made, unless the store already has
-// something newer.
-func (fr *factReader) storeAdvisories(ctx context.Context, vulns map[string][]scanner.Vulnerability) {
+// something newer. The IDs in skip (those whose answer the grade's own lookups stored) are left alone: the analysis's date
+// must not restamp the grade's answer.
+func (fr *factReader) storeAdvisories(ctx context.Context, vulns map[string][]scanner.Vulnerability, skip map[string]bool) {
 	if !fr.active() {
 		return
 	}
@@ -135,7 +136,7 @@ func (fr *factReader) storeAdvisories(ctx context.Context, vulns map[string][]sc
 	for _, list := range vulns {
 		for i := range list {
 			v := &list[i]
-			if seen[v.ID] {
+			if seen[v.ID] || skip[v.ID] {
 				continue
 			}
 			seen[v.ID] = true
