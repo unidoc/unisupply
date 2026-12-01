@@ -281,6 +281,10 @@ not score every CVE), the lookup failed, or the vuln has no CVE alias;
 absent `in_kev` means the KEV catalog was not consulted (`false` means
 "checked, not listed").
 
+`grade.rows[].severity_unknown` lists, sorted, the advisories of a row whose severity lookup failed. When one of them could
+change the letter the grade is Pending on `severity_lookup`; otherwise the letter stands and the list says which severities
+it was given without. It is absent when every lookup succeeded. See "Advisory lookups in a grade" in `docs/grading.md`.
+
 ## Policy engine
 
 `unisupply` ships two presets and accepts a custom JSON policy file. Policy

@@ -77,7 +77,7 @@ type VulnScanOptions struct {
 	// SkipAdvisoryLookups leaves out the severity enrichment and the EPSS and known-exploited lookups: no request goes to
 	// OSV, NVD, GitHub's advisory API, CISA or FIRST, and every finding is returned without a severity, a severity source,
 	// an enrichment state, EPSS or known-exploited fields (ClearAdvisoryAnswer), whatever govulncheck's record said. It is
-	// for a host that looks the advisories up when it grades. NeedsCalledPass then sees no severity, so in CalledPassAuto
+	// for a caller that looks the advisories up when it grades. NeedsCalledPass then sees no severity, so in CalledPassAuto
 	// the called pass runs whenever an advisory's package is imported.
 	SkipAdvisoryLookups bool
 }

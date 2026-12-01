@@ -936,7 +936,7 @@ func TestGrade_StageAnswerIsNotRestampedByTheAnalysis(t *testing.T) {
 }
 
 // A version 1 finding's own CVE alias answers its known-exploited status from the catalog when no fact names one: no lookup.
-func TestGrade_Version1KEVFromTheFindingsCVE(t *testing.T) {
+func TestGrade_Version1KEVFromTheFindingCVE(t *testing.T) {
 	const id, cve = "GO-2025-0053", "CVE-2025-0053"
 	h := stubAdvisorySources(t, map[string]string{id: osvRecord(id, "LOW", cve)}, nil, cve)
 	an := lookupAnalysis(1, gradeDate.Add(-time.Hour), scanner.Vulnerability{ID: id, Aliases: []string{cve}, Severity: "HIGH",
@@ -1112,7 +1112,7 @@ func TestStoreOwnLookupsOnly_Fixes(t *testing.T) {
 
 // A standard library finding's fix needs no Go release of its own: the Go release an analysis gives it is not the grade's
 // word, so it is not stored with the grade's own proxy date.
-func TestStoreOwnLookupsOnly_StdlibFixRequiresGoIsNotTheAnalysiss(t *testing.T) {
+func TestStoreOwnLookupsOnly_StdlibFixRequiresGoIsDropped(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, ".info") {

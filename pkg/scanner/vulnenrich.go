@@ -226,8 +226,7 @@ func ValidVulnID(id string) bool { return validateVulnID(id) }
 // Enrich, but from the ID alone: the aliases it follows (GHSA and CVE records on OSV, then NVD and GitHub by CVE) are those
 // of OSV's own record of the ID, so whoever asks cannot choose what is looked up, or later stored, under the ID. Unlike
 // Enrich, a 404 on the ID's own OSV record is a failed lookup: with no record there is nothing to follow, and an invented ID
-// must not read as an advisory nobody has scored. A malformed ID is a failed lookup and makes no request. It is for a host
-// that grades an analysis it did not make, or made earlier.
+// must not read as an advisory nobody has scored. A malformed ID is a failed lookup and makes no request.
 func (e *VulnEnricher) LookupAdvisory(ctx context.Context, id string) (a AdvisoryAnswer, warnings []string) {
 	v := Vulnerability{ID: id, Severity: "UNKNOWN"}
 	warnings, out := e.enrich(ctx, &v, true, false)

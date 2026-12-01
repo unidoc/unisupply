@@ -24,8 +24,7 @@ const defaultMaxAdvisoryLookups = 200
 var advisoryStageTimeout = 5 * time.Minute
 
 // lookupStart is where a grade's pass over the sorted advisory IDs starts (taken modulo their number): a random place, so no
-// fixed prefix of IDs takes the cap's slots on every grade. A hash with a new random seed gives it without math/rand. Tests
-// replace it.
+// fixed prefix of IDs takes the cap's slots on every grade. A hash with a new random seed gives it. Tests replace it.
 var lookupStart = func() int { return int(maphash.Bytes(maphash.MakeSeed(), nil) >> 1) }
 
 // stageTimeout is advisoryStageTimeout, or half the time left before the caller's deadline when that is earlier, so the rest
@@ -97,8 +96,8 @@ func newAdvisoryStage(an *Analysis, fr *factReader, opts *Options, githubToken s
 // and no store call. The cap counts the IDs that cost a lookup request: one a fresh fact answers, one answered from the
 // enricher's cache (no request is made) and a malformed one take no slot, so an analysis with more advisories than the cap
 // converges over grades, with or without a store. An ID past the cap is a failed lookup. The pass over the sorted IDs starts
-// at a random place each grade (lookupStart), so advisories that keep failing, however many and wherever they
-// sort, cannot take the slots on every grade: on each grade every advisory not yet answered is asked with a chance of at least the cap
+// at a random place each grade (lookupStart), so advisories that keep failing, however many and wherever they sort, cannot
+// take the slots on every grade: on each grade every advisory not yet answered is asked with a chance of at least the cap
 // over the number of the analysis's advisories, and a failure takes no slot while it is cached (an hour, or a day for an ID
 // OSV answers with another ID's record).
 func (s *advisoryStage) run(ctx context.Context, vulns map[string][]scanner.Vulnerability) (stored map[string]bool) {
@@ -127,7 +126,11 @@ func (s *advisoryStage) run(ctx context.Context, vulns map[string][]scanner.Vuln
 		s.setEPSS(stageCtx, byID, s.cves)
 	}
 	if s.failed > 0 {
-		progress.From(ctx).Warn("the severity of %d advisories could not be looked up; a later grade asks again", s.failed)
+		noun := "advisories"
+		if s.failed == 1 {
+			noun = "advisory"
+		}
+		progress.From(ctx).Warn("the severity of %d %s could not be looked up; a later grade asks again", s.failed, noun)
 	}
 	return s.stored
 }

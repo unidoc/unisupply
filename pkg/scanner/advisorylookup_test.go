@@ -328,7 +328,7 @@ func TestLookupAdvisory_CancelledLookupIsNotCached(t *testing.T) {
 }
 
 // Enrich's cache entries are as they were before the lookups by ID: no aliases, record flag or record id.
-func TestEnrich_CacheEntryHasNoRecordFields(t *testing.T) {
+func TestVulnEnrich_CacheEntryHasNoRecordFields(t *testing.T) {
 	rt, _ := osvRecords(t, map[string]string{
 		"GO-2026-0032":        `{"id":"GO-2026-0032","aliases":["GHSA-jjjj-kkkk-llll"]}`,
 		"GHSA-jjjj-kkkk-llll": `{"id":"GHSA-jjjj-kkkk-llll","aliases":["CVE-2026-3232"],"database_specific":{"severity":"HIGH"}}`,

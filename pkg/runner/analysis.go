@@ -392,7 +392,8 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 		an.Interrupted = ctx.Err() != nil
 	}
 	if opts.SkipAdvisoryLookups {
-		// An analysis made by any scanner, including a stubbed one, must not carry advisory answers when the lookups were skipped.
+		// An analysis made by any scanner, including a stubbed one, must not carry advisory answers when the lookups were
+		// skipped.
 		for _, list := range an.Vulns {
 			for i := range list {
 				scanner.ClearAdvisoryAnswer(&list[i])

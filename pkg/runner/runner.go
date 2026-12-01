@@ -126,11 +126,12 @@ type Options struct {
 	// does not read it.
 	Facts facts.Store
 
-	// SkipAdvisoryLookups makes Analyse (and Run) leave out the advisory lookups: the severity of each finding (OSV, NVD,
-	// GitHub) and its EPSS and known-exploited status (FIRST, CISA). No request goes to those hosts. The analysis says so
-	// (Analysis.AdvisoryLookups "skipped" and SchemaVersion 2, either of which marks it), its findings carry none of those fields, and Grade looks them up.
-	// It is for a host that grades an analysis it did not make, or made earlier, and wants the advisory facts to be the
-	// grade's own.
+	// SkipAdvisoryLookups makes Analyse leave out the advisory lookups: the severity of each finding (OSV, NVD, GitHub) and
+	// its EPSS and known-exploited status (FIRST, CISA). The analysis makes no request to those sources and says so
+	// (Analysis.AdvisoryLookups "skipped" and SchemaVersion 2, either of which marks it); its findings carry none of those
+	// fields, and Grade looks them up. Run grades the analysis it makes, so with this option its lookups are made at grade
+	// time instead. It is for a caller that grades an analysis it did not make, or made earlier, and wants the advisory facts
+	// to be the grade's own.
 	SkipAdvisoryLookups bool
 
 	// GradeAdvisoryLookups makes Grade (and Run) look up again the severities and known-exploited statuses that an analysis
