@@ -53,8 +53,8 @@ func Grade(ctx context.Context, an *Analysis, f facts.Store, date time.Time, opt
 	if an == nil || an.GoMod == nil || an.Graph == nil {
 		return nil, errors.New("grade: no analysis")
 	}
-	if an.SchemaVersion != AnalysisSchemaVersion && an.SchemaVersion != analysisSchemaSkippedLookups {
-		return nil, fmt.Errorf("grade: the analysis has schema version %d, this unisupply reads %d and %d: analyse again", an.SchemaVersion, AnalysisSchemaVersion, analysisSchemaSkippedLookups)
+	if an.SchemaVersion != AnalysisSchemaVersion && an.SchemaVersion != AnalysisSchemaVersionSkippedLookups {
+		return nil, fmt.Errorf("grade: the analysis has schema version %d, this unisupply reads %d and %d: analyse again", an.SchemaVersion, AnalysisSchemaVersion, AnalysisSchemaVersionSkippedLookups)
 	}
 	if date.IsZero() {
 		date = time.Now().UTC().Truncate(24 * time.Hour)

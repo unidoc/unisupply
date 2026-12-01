@@ -436,8 +436,8 @@ module is never looked up: its severity is a failed lookup.
 
 A lookup takes the advisory's ID alone. The aliases it follows (GHSA and CVE records on OSV, then NVD and GitHub by CVE) and the
 CVE it checks against CISA's catalog are those of OSV's own record of the ID, never the analysis's, so an analysis cannot choose
-what is stored under an ID. A malformed ID is not asked for. An ID OSV has no record of (a 404), or whose answer is the record of
-another ID, is a failed lookup. The grade sets the finding from its own answer, so a looked-up severity applies even when the
+what is stored under an ID. A malformed ID is not asked for. An ID OSV has no record of (a 404), whose answer is the record of
+another ID, or whose record OSV did not answer with (an outage), is a failed lookup: no other source is asked by the ID itself. The grade sets the finding from its own answer, so a looked-up severity applies even when the
 analysis's `analysed_at` is ahead of the grading host's clock.
 
 Each answer (a severity, or "unscored") is written to the facts store as it arrives, with the known-exploited status the grade

@@ -510,7 +510,7 @@ func TestAnalysis_EitherMarkSkipsTheLookups(t *testing.T) {
 		an   Analysis
 		want bool
 	}{
-		{Analysis{SchemaVersion: analysisSchemaSkippedLookups}, true},
+		{Analysis{SchemaVersion: AnalysisSchemaVersionSkippedLookups}, true},
 		{Analysis{SchemaVersion: 1, AdvisoryLookups: AdvisoryLookupsSkipped}, true},
 		{Analysis{SchemaVersion: 1}, false},
 	} {

@@ -269,11 +269,12 @@ const (
 	sourceOtherRecord = "other_record"
 )
 
-// noRecordReason is the failure reason of a lookup whose ID OSV has no record of, and otherRecordReason that of one whose OSV
-// answer is the record of another ID.
+// noRecordReason is the failure reason of a lookup whose ID OSV has no record of, otherRecordReason that of one whose OSV
+// answer is the record of another ID, and osvNoAnswerReason that of one whose OSV record could not be read.
 const (
 	noRecordReason    = "OSV has no record of the advisory"
 	otherRecordReason = "OSV answered with the record of another advisory"
+	osvNoAnswerReason = "OSV did not answer"
 )
 
 // failLookup marks v's severity lookup as failed for the reason and returns the message for the warnings.
@@ -405,6 +406,15 @@ func (e *VulnEnricher) enrich(ctx context.Context, v *Vulnerability, idOnly, cac
 	if idOnly && noRecord {
 		save(&enrichResult{Source: sourceNoRecord, FailReason: noRecordReason})
 		return append(warnings, failLookup(v, false, noRecordReason)), out
+	}
+	if idOnly && osvResult == nil {
+		// OSV did not answer: without the ID's own record there are no aliases to follow, and an answer from NVD by the ID
+		// itself would rest on no record of it (and be refused when read back from the cache). A failed lookup, cached like
+		// any other failure unless its context ended.
+		if ctx.Err() == nil {
+			save(&enrichResult{Source: "none", FailReason: osvNoAnswerReason})
+		}
+		return append(warnings, failLookup(v, false, osvNoAnswerReason)), out
 	}
 	if idOnly && osvResult != nil && recordID != v.ID {
 		// A record of another advisory is not this one's answer: a failed lookup, cached for a day (see loadCache).

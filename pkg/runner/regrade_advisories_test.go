@@ -154,7 +154,7 @@ func lookupAnalysis(schema int, analysed time.Time, vulns ...scanner.Vulnerabili
 		Integrity: &scanner.IntegrityReport{}, VulnScan: VulnScanOutcome{Scanned: true},
 		Vulns: map[string][]scanner.Vulnerability{lookupDep: vulns},
 	}
-	if schema == analysisSchemaSkippedLookups {
+	if schema == AnalysisSchemaVersionSkippedLookups {
 		an.AdvisoryLookups = AdvisoryLookupsSkipped
 	}
 	return an
@@ -196,7 +196,7 @@ func failedLookup(id string) scanner.Vulnerability {
 // Grade reads an analysis made with the lookups (version 1) and one made without them (version 2), and refuses any other.
 func TestGrade_ReadsSchemaVersions1And2(t *testing.T) {
 	stubAdvisorySources(t, nil, nil)
-	for _, v := range []int{AnalysisSchemaVersion, analysisSchemaSkippedLookups} {
+	for _, v := range []int{AnalysisSchemaVersion, AnalysisSchemaVersionSkippedLookups} {
 		if _, err := Grade(context.Background(), lookupAnalysis(v, gradeDate), lookupStore(t), gradeDate, Options{Timeout: time.Second}); err != nil {
 			t.Errorf("schema %d: %v", v, err)
 		}

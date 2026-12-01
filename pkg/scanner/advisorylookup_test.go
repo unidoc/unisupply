@@ -129,6 +129,28 @@ func TestLookupAdvisory_UnscoredFailedAndMalformed(t *testing.T) {
 	}
 }
 
+// A lookup by a CVE ID that OSV does not answer fails, and NVD is not asked by the ID itself: without OSV's record there is
+// nothing to follow. The failure is cached as such, so the next lookup and CachedAdvisory give the same answer.
+func TestLookupAdvisory_CVEIDWithNoOSVAnswerFails(t *testing.T) {
+	down, asked := osvRecords(t, nil, http.StatusServiceUnavailable) // any request to NVD or GitHub fails the test
+	e := newEnricherWithTransport(t, down, "", nil)
+	const id = "CVE-2024-23653"
+	a, _ := e.LookupAdvisory(context.Background(), id)
+	if !a.Failed || a.Severity != "" || a.Cached || len(a.Errors) == 0 || !strings.Contains(a.Errors[0], osvNoAnswerReason) {
+		t.Fatalf("fresh answer = %+v", a)
+	}
+	again, _ := e.LookupAdvisory(context.Background(), id)
+	if !again.Failed || !again.Cached || len(again.Errors) == 0 || !strings.Contains(again.Errors[0], osvNoAnswerReason) {
+		t.Errorf("second answer = %+v", again)
+	}
+	if c, ok := e.CachedAdvisory(id); !ok || !c.Failed || len(c.Errors) == 0 || !strings.Contains(c.Errors[0], osvNoAnswerReason) {
+		t.Errorf("CachedAdvisory = %+v, %t", c, ok)
+	}
+	if asked["/v1/vulns/"+id] != 1 {
+		t.Errorf("OSV asked %v", asked)
+	}
+}
+
 // OSV's answer must be the record of the ID asked for: a record of another ID is a failed lookup, nothing of it is used, and the
 // failure is cached (the next answer makes no request). A record of another ID that Enrich cached is not served either, while
 // Enrich keeps using it as before.

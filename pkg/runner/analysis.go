@@ -21,17 +21,18 @@ import (
 	"github.com/unidoc/unisupply/pkg/vulndb"
 )
 
-// AnalysisSchemaVersion is the version of the Analysis JSON. It changes when a stored analysis can no longer be read by the
-// code that grades it; a reader that finds another value must analyse again. Version 2 is an analysis made without the
-// advisory lookups (Options.SkipAdvisoryLookups); Grade reads versions 1 and 2.
+// AnalysisSchemaVersion is the version of the Analysis JSON an analysis made with the advisory lookups has. It changes when a
+// stored analysis can no longer be read by the code that grades it. Version 2 (AnalysisSchemaVersionSkippedLookups) is an
+// analysis made without them (Options.SkipAdvisoryLookups). Grade reads both; a reader that finds any other value must
+// analyse again.
 const AnalysisSchemaVersion = 1
 
 // AdvisoryLookupsSkipped is Analysis.AdvisoryLookups for an analysis made with Options.SkipAdvisoryLookups.
 const AdvisoryLookupsSkipped = "skipped"
 
-// analysisSchemaSkippedLookups is the schema version of an analysis made without the advisory lookups. A reader that graded
-// it without looking the advisories up would read every severity as unpublished, so a reader that cannot must refuse it.
-const analysisSchemaSkippedLookups = 2
+// AnalysisSchemaVersionSkippedLookups is the schema version of an analysis made without the advisory lookups. A reader that
+// grades only version 1 refuses it ("analyse again") instead of grading every missing severity as unscored.
+const AnalysisSchemaVersionSkippedLookups = 2
 
 // Analysis is what unisupply learns from a module's code and nothing that depends on the day: the build list with how each
 // module is reached, the requirement graph, the integrity audit of go.mod and go.sum, and govulncheck's findings with their
@@ -199,7 +200,7 @@ func (a *Analysis) Status() scanner.ScanStatus {
 // lookupsSkipped is true for an analysis made without the advisory lookups. Either mark is enough, so an analysis that has
 // one and not the other is never graded on severities it was not given.
 func (a *Analysis) lookupsSkipped() bool {
-	return a.SchemaVersion == analysisSchemaSkippedLookups || a.AdvisoryLookups == AdvisoryLookupsSkipped
+	return a.SchemaVersion == AnalysisSchemaVersionSkippedLookups || a.AdvisoryLookups == AdvisoryLookupsSkipped
 }
 
 // analysisState is what Run carries from the analysis to the grade in the same process, so it does not look up again what
@@ -313,7 +314,7 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 		an.AnalysedAt = opts.Now
 	}
 	if opts.SkipAdvisoryLookups {
-		an.SchemaVersion, an.AdvisoryLookups = analysisSchemaSkippedLookups, AdvisoryLookupsSkipped
+		an.SchemaVersion, an.AdvisoryLookups = AnalysisSchemaVersionSkippedLookups, AdvisoryLookupsSkipped
 	}
 	st := &analysisState{token: tokenStatus, scanStart: scanStart}
 	var scanInfo scanner.ScanInfo

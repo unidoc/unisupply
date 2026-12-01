@@ -65,9 +65,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **`runner.Options.SkipAdvisoryLookups`** makes `Analyse` leave out the advisory lookups: it sends no request to OSV, NVD,
   GitHub's advisory API, CISA or FIRST, and no finding carries a severity, a severity source, an enrichment state, EPSS or
   known-exploited fields. The analysis says so with `advisory_lookups: "skipped"` (`runner.AdvisoryLookupsSkipped`) and
-  **`schema_version` 2**. `runner.Grade` reads versions 1 and 2 and always looks a version 2 analysis's advisories up;
-  v0.9.0 refuses it ("analyse again"). `Run` grades the analysis it makes, so with the option its lookups are made at grade
-  time. In `--called-pass auto` the called pass runs more often for such an analysis, since its test sees no severity. It is
+  **`schema_version` 2** (`runner.AnalysisSchemaVersionSkippedLookups`). `runner.Grade` reads versions 1 and 2 and always
+  looks a version 2 analysis's advisories up; v0.9.0 refuses it ("analyse again"). `Run` grades the analysis it makes, so
+  with the option its lookups are made at grade time. In `--called-pass auto` the called pass runs more often for such an analysis, since its test sees no severity. It is
   for a caller that grades an analysis it did not make, or made earlier.
 - **`runner.Options.GradeAdvisoryLookups`** makes `Grade` look up again the severities and known-exploited statuses a version 1
   analysis failed to get. **`runner.Options.MaxAdvisoryLookups`** caps the advisories of dependency and standard library
@@ -79,8 +79,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   advisory answers, the fix dates that are the module proxy's and the module statuses. The grade of a version 2 analysis writes
   by the same rules whatever the option says.
 - **`scanner.VulnEnricher.LookupAdvisory`** looks an advisory up by its ID alone, following the aliases of OSV's own record of
-  the ID; a 404 on that record, or a record of another ID, is a failed lookup. Its answers (`scanner.AdvisoryAnswer`) are kept
-  in their own cache files; a lookup answered with the record of another ID is cached for a day.
+  the ID; a 404 on that record, a record of another ID, or no answer from OSV is a failed lookup. Its answers
+  (`scanner.AdvisoryAnswer`) are kept in their own cache files; a lookup answered with the record of another ID is cached for a day.
   **`VulnEnricher.CachedAdvisory`** gives the same answer from the cache alone, **`scanner.ValidVulnID`** says whether an ID
   may be looked up, and **`scanner.ClearAdvisoryAnswer`** removes a finding's advisory answers.
   `VulnScanOptions.SkipAdvisoryLookups` is the scanner's side of the option.
