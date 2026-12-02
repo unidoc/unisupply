@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,8 @@ type fakeGovulncheck struct {
 	failAt   string // a level that fails
 	// notCalled makes the symbol-level pass report the package as imported but its vulnerable function as not called
 	notCalled bool
+	// aliases is the OSV record's aliases as a JSON array; empty means none
+	aliases string
 }
 
 func (f *fakeGovulncheck) run(_ context.Context, _ []string, _, level string, stdout, _ io.Writer) error {
@@ -26,7 +29,11 @@ func (f *fakeGovulncheck) run(_ context.Context, _ []string, _, level string, st
 	if level == f.failAt {
 		return errors.New("govulncheck: loading packages: killed")
 	}
-	fmt.Fprintf(stdout, `{"osv":{"id":"GO-2026-0001","summary":"s","affected":[{"package":{"name":"example.com/dep","ecosystem":"Go"},"database_specific":{"severity":%q},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"v1.2.0"}]}]}]}}`+"\n", f.severity)
+	aliases := f.aliases
+	if aliases == "" {
+		aliases = "[]"
+	}
+	fmt.Fprintf(stdout, `{"osv":{"id":"GO-2026-0001","aliases":%s,"summary":"s","affected":[{"package":{"name":"example.com/dep","ecosystem":"Go"},"database_specific":{"severity":%q},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"v1.2.0"}]}]}]}}`+"\n", aliases, f.severity)
 	trace := `{"module":"example.com/dep","version":"v1.1.0","package":"example.com/dep/p"}`
 	if level == scanLevelSymbol && !f.notCalled {
 		trace = `{"module":"example.com/dep","version":"v1.1.0","package":"example.com/dep/p","function":"Do","position":{"filename":"p.go","line":3,"column":1}},{"module":"example.com/app","package":"example.com/app","function":"main","position":{"filename":"main.go","line":5,"column":2}}`
@@ -335,5 +342,36 @@ func TestScanVulns_InheritedGOVERSIONEqual(t *testing.T) {
 	}
 	if w := hasGoVersionWarning(warnings); w != "" {
 		t.Errorf("unexpected warning %q", w)
+	}
+}
+
+// Without the advisory lookups no request goes to an advisory source, and no finding keeps a severity or a threat-intel
+// field, even one govulncheck's record had. The called pass's test sees no severity.
+func TestScanVulns_SkipAdvisoryLookupsAsksNoAdvisorySource(t *testing.T) {
+	prev := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = prev })
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case osvHost, nvdHost, ghsaHost, kevHost, epssHost:
+			t.Errorf("an advisory source was asked: %s", req.URL)
+		}
+		return nil, errors.New("no network in this test")
+	})
+	f := &fakeGovulncheck{severity: "HIGH", aliases: `["CVE-2026-1111"]`}
+	var seen string
+	vulns, _, scanned, err, _, _ := scanWithFake(t, f, VulnScanOptions{SkipAdvisoryLookups: true,
+		NeedsCalledPass: func(m map[string][]Vulnerability) (bool, string) {
+			seen = m["example.com/dep"][0].Severity
+			return false, "test"
+		}})
+	if err != nil || !scanned {
+		t.Fatalf("scanned=%v err=%v", scanned, err)
+	}
+	v := vulns["example.com/dep"][0]
+	if v.Severity != "" || v.SeveritySource != "" || v.EnrichmentAttempted || v.KEVChecked || v.EPSSScore != nil || seen != "" {
+		t.Errorf("finding = %+v, severity seen by the called-pass test %q", v, seen)
+	}
+	if len(v.Aliases) != 1 || v.FixedVersion != "v1.2.0" {
+		t.Errorf("what govulncheck found must stay: %+v", v)
 	}
 }

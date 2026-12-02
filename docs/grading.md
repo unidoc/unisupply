@@ -170,7 +170,9 @@ letter, `grade.pending` says which check failed and why, and lists what is known
 8. `severity_lookup`: the severity of a reached finding could not be looked up (OSV, NVD and GitHub did not answer, usually
    NVD's rate limit without an API key) and a different severity would change the letter. A lookup that failed is a check that
    did not run, not an unpublished severity: it is retried (paced, with backoff) and, if it still fails, the grade is Pending.
-   A severity nobody has published (the lookup answered) stays an estimate and marks the letter with `*`.
+   A severity nobody has published (the lookup answered) stays an estimate and marks the letter with `*`. When a failed lookup
+   cannot change the letter, the letter is given and the row lists the advisory in `severity_unknown` (see [JSON](#json)). The
+   field is additive: it changes no letter and no score.
 
 A Pending result publishes no letter, no deciding row and no score; `pending.known` says what is known.
 
@@ -395,6 +397,77 @@ and the reason says to analyse again. The imported finding would otherwise keep 
 known-exploited F floor and the called critical score apply to called findings only). The same holds for an analysis made without
 `--grade-stdlib` and graded with it.
 
+### Advisory lookups in a grade
+
+By default the analysis looks each advisory up (its severity from OSV, NVD and GitHub, its EPSS score and its known-exploited
+status), and the grade uses what the analysis found, or a fact in the store that is fresh and newer than the analysis. A library
+host that grades an analysis it did not make, or made earlier, can move those lookups to the grade. The CLI does not change.
+
+- `runner.Options.SkipAdvisoryLookups` makes `Analyse` skip them. No request goes to OSV, NVD, GitHub's advisory API, CISA or
+  FIRST; no finding carries a severity, a severity source, an enrichment state, EPSS or known-exploited fields; and the analysis
+  says so: `advisory_lookups` is `skipped` and `schema_version` is 2 (either mark is enough). Such an analysis is always graded
+  with the lookups below, whatever the other options say, and an older unisupply, which reads only version 1, refuses it
+  ("analyse again") instead of grading every severity as unpublished. The called pass's test sees no severity, so in `auto`
+  mode the called pass runs whenever an advisory's package is imported: such an analysis can take longer and more memory than
+  one made with the lookups.
+- `runner.Options.GradeAdvisoryLookups` makes `Grade` look up again what a version 1 analysis failed to look up.
+
+Which severity a finding gets:
+
+| The analysis | A fresh fact newer than the analysis | A fresh fact older than the analysis | No fresh fact |
+|---|---|---|---|
+| version 1, severity known | the fact | the analysis | the analysis (no lookup) |
+| version 1, lookup failed | the fact | looked up | looked up |
+| version 2 (`skipped`) | the fact | the fact | looked up |
+
+A stored "unscored" (every source answered, none published a severity) is an answer: the finding stays an estimate and is not
+looked up again while the fact is fresh. For a version 1 analysis the facts newer than it are applied first, so a known severity
+stays the analysis's with or without a store.
+
+The known-exploited status follows the same table, with "known" meaning checked against CISA's catalog, and a fact whose
+advisory has no CVE answers the question. When only the known-exploited status is missing, the catalog answers it without a
+lookup and nothing is stored by the lookups (by default a version 1 analysis's own facts are still written, as before): by the
+CVE of a fresh fact when there is one, and otherwise, for a version 1 finding (which is checked only when it has a CVE alias),
+by the finding's own CVE alias. A version 2 finding never uses the analysis's CVE: without a fact that names one, it is looked
+up. For a version 2 analysis the EPSS scores come from FIRST at grade time, the catalog's age (`notes`, `known_exploited`) is
+that of the grade's own copy, and each finding's aliases are those of OSV's record or of the fact when the grade learned them,
+so the analysis's aliases do not decide whether a known-exploited check counts as missing. A version 2 finding of a private
+module is never looked up: its severity is a failed lookup.
+
+A lookup takes the advisory's ID alone. The aliases it follows (GHSA and CVE records on OSV, then NVD and GitHub by CVE) and the
+CVE it checks against CISA's catalog are those of OSV's own record of the ID, never the analysis's, so an analysis cannot choose
+what is stored under an ID. A malformed ID is not asked for. An ID OSV has no record of (a 404), whose answer is the record of
+another ID, or whose record OSV did not answer with (an outage), is a failed lookup: no other source is asked by the ID itself. The grade sets the finding from its own answer, so a looked-up severity applies even when the
+analysis's `analysed_at` is ahead of the grading host's clock.
+
+Each answer (a severity, or "unscored") is written to the facts store as it arrives, with the known-exploited status the grade
+read, and stamped with the time it was looked up; an answer from the enricher's cache keeps the time of the lookup that filled
+the cache. A stamp later than the date of the grade counts as fresh. A fact already in the store is never replaced by an older
+answer, and the analysis's own word is not written over an answer the grade stored. A lookup that failed is not stored; the
+enricher's own cache decides when it is asked again: after a day for an ID OSV answers with another ID's record, after one hour
+for other failures (a 404 on the ID's own record included), and two minutes after a rate limit. A lookup cut off by the deadline
+is not cached.
+
+One grade sends a lookup request for at most `runner.Options.MaxAdvisoryLookups` distinct advisories (200 when zero or less).
+Only an advisory that costs a request takes a slot. One that a fresh fact answers, one the catalog answers as above, a malformed
+ID, and one answered from the enricher's own cache (a cached failure included) do not; the cache is read first, so a cached
+answer is used even past the cap. An analysis with more advisories than the cap converges, with or without a store: each grade
+answers up to the cap's advisories, and the next takes them from the store or the cache and looks up others. Each grade starts
+its pass over the sorted IDs at a random place, so advisories that keep failing cannot take the slots on every grade, wherever
+they sort: on every grade each advisory not yet answered is asked with a chance of at least the cap over the number of the
+analysis's advisories, and a failure takes no slot while the cache holds it. EPSS, which the grade does not read, is asked for
+at most the first `MaxAdvisoryLookups` CVEs. The lookups have 5 minutes, or half the time left before the caller's deadline when
+that is earlier, and within it the enricher's budget for NVD's pacing (3 minutes); the facts store is read and written with the
+caller's own time. An advisory past the cap or the time, or any advisory when offline, is a failed lookup with no request,
+though a fresh fact or the enricher's cache still answers it. A failed lookup is Pending (`severity_lookup`) when its severity
+could change the letter, and listed in `severity_unknown` when it could not.
+
+A version 2 analysis has no word on a fix date either: for it the grade writes a fix only when its date is the module proxy's.
+`runner.Options.StoreOwnLookupsOnly` makes the grade write only what it learned from a source itself: its advisory answers, the
+fix dates that are the module proxy's (`fix_date_source` `module_proxy`) and the module statuses. What the analysis says of an
+advisory, and a fix date that is the advisory's own, are not written. A version 2 analysis follows the same rules whatever the
+option says.
+
 ## JSON
 
 The `grade` object of `--format json`:
@@ -422,6 +495,12 @@ finding whose fix is under 14 days old. The grade of a stored analysis can chang
 `letter` is absent and `pending` present when the grade is Pending: `pending.check` names the check that did not run, and
 for a failed `vulnerability_scan` `pending.code` and `pending.kind` carry the scan failure's reason code and kind (see
 [Pending](#pending)). `estimated: true` marks a letter that an unpublished severity could change (`C*`).
+
+`severity_unknown` on a row lists, sorted, the advisories of that row whose severity lookup failed and that no alias's severity
+replaced. They are scored as medium, like an unpublished severity. When a different severity could change the letter the grade
+is Pending (`severity_lookup`) and names them; otherwise the letter stands and `severity_unknown` says which severities it was
+given without. It is set on every row, with or without the advisory lookups at grade time (an analysis's own failed lookups are
+listed too), and is absent when every lookup of the row answered. It is additive: it never changes a letter or a score.
 
 ## Policy
 

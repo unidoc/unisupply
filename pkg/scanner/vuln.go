@@ -627,6 +627,16 @@ func CVEAlias(v *Vulnerability) string {
 	return ""
 }
 
+// ClearAdvisoryAnswer removes from v what the advisory lookups set, and what an analysis made without them must not vouch
+// for: the severity, its source and alias, the enrichment state, and the EPSS and known-exploited fields. The aliases, the
+// publication and fix dates and everything govulncheck found about the code stay.
+func ClearAdvisoryAnswer(v *Vulnerability) {
+	v.Severity, v.SeveritySource, v.SeverityAlias = "", "", ""
+	v.EnrichmentAttempted, v.EnrichmentFailed, v.EnrichmentErrors = false, false, nil
+	v.EPSSScore, v.EPSSPercentile, v.EPSSDate = nil, nil, ""
+	v.InKEV, v.KEVChecked, v.KEVCatalogStaleSince, v.KEVDateAdded, v.KEVRansomware = false, false, nil, "", ""
+}
+
 // enrichThreatIntel populates EPSS and KEV fields on every vulnerability that
 // has a CVE alias. Both lookups are best-effort: failures produce warnings,
 // never errors — the scan completes with the threat-intel fields absent.
