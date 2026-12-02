@@ -558,6 +558,9 @@ func TestResolvePackageGraphFollowsGoEnvPlatform(t *testing.T) {
 	goenv := filepath.Join(t.TempDir(), "goenv")
 	write(t, goenv, "GOOS="+other+"\nCGO_ENABLED=0\n")
 	t.Setenv("GOENV", goenv)
+	// A non-empty CGO_ENABLED in the environment (often exported for go test -race) overrides the GOENV file; an empty
+	// one falls through to it. hostTarget clears GOOS and GOARCH the same way.
+	t.Setenv("CGO_ENABLED", "")
 
 	g, _, err := Resolve(context.Background(), filepath.Join(mainDir, "go.mod"), false)
 	if err != nil {

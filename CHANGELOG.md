@@ -156,8 +156,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   with `go env` in the project, and the import chain (`import_path`) comes from that platform's listing; the old rule
   applies only when `go env` fails. Nothing changes when `GOOS` and `GOARCH` are set in the environment, or when neither is
   set anywhere and the Go toolchain is built for the same platform as unisupply. The resolver's `go env` call now runs
-  before the listings, and it and the vulnerability scan's `go env` calls show in `--network-log` as `NET SUBPROCESS` lines,
-  since any of them can download the toolchain a go.mod names (#155).
+  before the listings, and it, the vulnerability scan's `go env` calls and the `go env GOVERSION` that reads the Go release
+  the standard library is graded at show in `--network-log` as `NET SUBPROCESS` lines, since any of them can download the
+  toolchain a go.mod names. The last one also ran without the `--offline` settings, so offline it could download that
+  toolchain through the proxy; it now runs with them like the other go commands (#155).
 - **An empty `GOVERSION=` in the environment no longer sends the standard library scan to the wrong Go.** govulncheck takes
   the last `GOVERSION` entry and, when it is empty, runs `go env` in the directory unisupply was started from; unisupply
   counted the empty entry as set and did not add the project's Go, so the standard-library findings could belong to a

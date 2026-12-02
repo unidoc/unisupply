@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/unidoc/unisupply/pkg/grade"
+	"github.com/unidoc/unisupply/pkg/netlog"
 	"github.com/unidoc/unisupply/pkg/offline"
 	"github.com/unidoc/unisupply/pkg/parser"
 	"github.com/unidoc/unisupply/pkg/resolver"
@@ -502,10 +503,21 @@ func kevUnchecked(vulns map[string][]scanner.Vulnerability, stdlib []scanner.Vul
 
 // scanToolchainVersion is the Go release the scan ran with ("go1.26.9"), as the go command in dir reports it, or "" when
 // it cannot be read. The standard library's advisories are matched against it.
+//
+// Like the resolver's and the scanner's go env calls it can download the toolchain go.mod names (GOTOOLCHAIN), so it is
+// logged as a NET SUBPROCESS line and runs with offline.Env: offline, a toolchain that is not installed is not fetched and
+// the version is "" (the vulnerability scan does not run offline, so no standard-library finding is graded against it).
 func scanToolchainVersion(ctx context.Context, dir string) string {
+	netlog.Subprocess("go env GOVERSION",
+		offline.SubprocessNote("reads the Go release the standard library is graded at; may download the Go toolchain go.mod names, see GOTOOLCHAIN"))
+
+	env := offline.Env(os.Environ())
+	if env == nil {
+		env = os.Environ()
+	}
 	cmd := exec.CommandContext(ctx, "go", "env", "GOVERSION")
 	cmd.Dir = dir
-	cmd.Env = os.Environ()
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
