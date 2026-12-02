@@ -105,6 +105,13 @@ changes the analysis. `pkg/facts` is the store interface (`Memory`, `None`; the 
 vulnerability database's index (which modules' advisories changed since a time, and the fingerprint in `Identity`).
 govulncheck runs at package level first and at symbol level only when `grade.CalledPassCanChangeLetter` says it can change the
 letter (`--called-pass auto|always|never`, `scan.called_pass` in the JSON). The JSON has `scan_status` and `dependency_graph`.
+The advisory lookups (severity, EPSS, known-exploited status) are made by `Analyse` by default. A library host can move them to
+`Grade`: `Options.SkipAdvisoryLookups` makes an analysis without them (`advisory_lookups: "skipped"`, schema version 2, which
+`Grade` always looks up), `GradeAdvisoryLookups` looks up a version 1 analysis's failed lookups again, `MaxAdvisoryLookups` caps
+the lookup requests one grade sends (200), and `StoreOwnLookupsOnly` writes only what the grade learned itself to the facts
+store. A lookup takes the advisory ID alone (`VulnEnricher.LookupAdvisory`: aliases from OSV's record, its own `id-<ID>.json`
+cache files). A failed lookup that cannot change the letter is listed in the row's `severity_unknown`. See "Advisory lookups in
+a grade" in `docs/grading.md`; the code is `pkg/runner/regrade_advisories.go`.
 
 ## The 9 Scanners
 

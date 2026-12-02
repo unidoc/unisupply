@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -269,6 +270,7 @@ func TestVulnEnrich_NVDBudgetStopsWaiting(t *testing.T) {
 	start := srv.clock.now()
 
 	resolved, rateLimited := 0, 0
+	var limited string
 	for i := range 14 {
 		v := goAdvisory(i)
 		e.Enrich(context.Background(), v)
@@ -277,6 +279,7 @@ func TestVulnEnrich_NVDBudgetStopsWaiting(t *testing.T) {
 			resolved++
 		case v.EnrichmentFailed && strings.HasPrefix(v.EnrichmentErrors[0], severityRateLimitedPrefix):
 			rateLimited++
+			limited = v.ID
 		default:
 			t.Errorf("%s: unexpected state severity=%q errors=%v", v.ID, v.Severity, v.EnrichmentErrors)
 		}
@@ -290,6 +293,10 @@ func TestVulnEnrich_NVDBudgetStopsWaiting(t *testing.T) {
 	}
 	if srv.nvdCalls != 4 {
 		t.Errorf("NVD requests = %d, want 4: lookups past the budget must not be sent", srv.nvdCalls)
+	}
+	// running out of the budget is not the context ending: the failure is cached as before
+	if _, err := os.Stat(e.cacheFilePath(limited, false)); err != nil {
+		t.Errorf("a failure past the budget was not cached: %v", err)
 	}
 }
 

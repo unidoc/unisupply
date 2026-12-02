@@ -126,6 +126,29 @@ type Options struct {
 	// does not read it.
 	Facts facts.Store
 
+	// SkipAdvisoryLookups makes Analyse leave out the advisory lookups: the severity of each finding (OSV, NVD, GitHub) and
+	// its EPSS and known-exploited status (FIRST, CISA). The analysis makes no request to those sources and says so
+	// (Analysis.AdvisoryLookups "skipped" and SchemaVersion 2, either of which marks it); its findings carry none of those
+	// fields, and Grade looks them up. Run grades the analysis it makes, so with this option its lookups are made at grade
+	// time instead. It is for a caller that grades an analysis it did not make, or made earlier, and wants the advisory facts
+	// to be the grade's own.
+	SkipAdvisoryLookups bool
+
+	// GradeAdvisoryLookups makes Grade (and Run) look up again the severities and known-exploited statuses that an analysis
+	// made with the lookups failed to get. An analysis made without them (SkipAdvisoryLookups) is always looked up. Each
+	// answer is written to Facts, stamped with the time it was looked up.
+	GradeAdvisoryLookups bool
+
+	// MaxAdvisoryLookups is the number of distinct advisories one grade may look up; the rest are failed lookups, looked up
+	// by a later grade. Zero or less means 200.
+	MaxAdvisoryLookups int
+
+	// StoreOwnLookupsOnly makes Grade (and Run) write to Facts only what the grade learned from a source itself: the answers
+	// of its advisory lookups, the fix dates that are the module proxy's (scanner.FixDateModuleProxy) and the module
+	// statuses. What the analysis says of an advisory, and a fix date that is the advisory's, are not written. The zero
+	// value writes them, as before.
+	StoreOwnLookupsOnly bool
+
 	// Now pins scanStart for deterministic scoring (all scanner age/activity
 	// classifications are computed against it). Defaults to
 	// time.Now().UTC().Truncate(24*time.Hour) if zero — the same
@@ -286,6 +309,7 @@ func vulnScanOptions(opts *Options, githubToken string, info *scanner.ScanInfo) 
 	return scanner.VulnScanOptions{
 		GitHubToken: githubToken, NVDAPIKey: opts.NVDAPIKey, Info: info,
 		CalledPass: opts.CalledPass, NeedsCalledPass: calledPassTest(opts.GradeStdlib),
+		SkipAdvisoryLookups: opts.SkipAdvisoryLookups,
 	}
 }
 
@@ -413,6 +437,10 @@ func resolveAllFixDates(ctx context.Context, opts scanner.FixDateOptions, stage 
 		// request, so each finding falls back to its advisory date.
 		if path == stdlibModule {
 			scanner.ResolveStdlibFixDates(ctx, opts, vulns[path])
+			// a standard library fix needs no Go release of its own; whatever an analysis gave is not kept
+			for i := range vulns[path] {
+				vulns[path][i].FixRequiresGo = ""
+			}
 		} else {
 			scanner.ResolveFixDates(ctx, opts, path, vulns[path])
 			// the Go release each fix needs, so the report can say when taking it raises the module's minimum Go

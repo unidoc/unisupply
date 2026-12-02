@@ -80,6 +80,13 @@ Severity and known-exploited status change without the vulnerability database ch
 "A later grade" in `docs/grading.md`: unisupply grades a stored analysis again with these facts, and asks for a new analysis when a
 newer fact means the called pass could change the letter.
 
+When a grade looks an advisory up itself ("Advisory lookups in a grade" in `docs/grading.md`), the advisory it writes to a store
+has the aliases of OSV's own record of the ID, an empty `severity` with `severity_source` `unscored` when no source published
+one, and `fetched_at` set to the time of the lookup (for an answer from the enricher's cache, the time of the lookup that filled
+it), which can be later than the date of the grade (it then counts as fresh). It does not replace a fact whose `fetched_at` is
+the same or later. A failed lookup is not written. `facts.HTTPStore` writes nothing, so a service sees these only through a store
+of its own.
+
 ### Fix
 
 ```json

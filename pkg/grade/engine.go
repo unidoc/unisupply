@@ -649,11 +649,38 @@ func Grade(input *Input) Result {
 	// once they are one finding, and only what is still estimated after the merge is substituted below.
 	merged := mergedInput(input)
 	res := gradeDecided(&merged)
+	markSeverityUnknown(&merged, &res)
 	// the next step is worked out once, on the final result: its re-grades are gradeOnce runs and never come back here
 	if res.Pending == nil {
 		res.NextStep = nextStep(&merged, &res)
 	}
 	return res
+}
+
+// markSeverityUnknown fills each row's SeverityUnknown from the merged input: the advisories still without a severity after
+// the merge whose lookup failed.
+func markSeverityUnknown(merged *Input, res *Result) {
+	ids := func(fs []Finding) []string {
+		var out []string
+		for i := range fs {
+			if fs[i].SeverityLookupFailed {
+				out = append(out, fs[i].ID)
+			}
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
+	}
+	byModule := map[string][]string{}
+	for i := range merged.Deps {
+		byModule[merged.Deps[i].Module] = ids(merged.Deps[i].Findings)
+	}
+	for i := range res.Rows {
+		if res.Rows[i].Self {
+			res.Rows[i].SeverityUnknown = ids(merged.Self.Findings)
+		} else {
+			res.Rows[i].SeverityUnknown = byModule[res.Rows[i].Module]
+		}
+	}
 }
 
 // gradeDecided is the grade with the estimate and severity-lookup checks, for an input whose advisories are merged.
