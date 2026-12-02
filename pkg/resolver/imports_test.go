@@ -10,14 +10,16 @@ import (
 	"testing"
 )
 
-// hostTarget is the "goos/goarch" of the machine running the tests, with the
-// environment overrides cleared so that the target go env resolves (and the
-// scanTarget() fallback) is the host too; setGoEnv turns the GOENV file off. It
-// skips the test when the host is not one of the listed targets.
+// hostTarget is the "goos/goarch" the test binary was built for. It sets GOOS and
+// GOARCH to it, so that the target go env resolves (and the scanTarget()
+// fallback) is that one too; setGoEnv turns the GOENV file off. Clearing them
+// would not do: go env then prints the toolchain's own platform, which differs
+// from the binary's in a cross-arch run (GOARCH=amd64 go test on an arm64 Mac).
+// It skips the test when the target is not one of the listed targets.
 func hostTarget(t *testing.T) string {
 	t.Helper()
-	t.Setenv("GOOS", "")
-	t.Setenv("GOARCH", "")
+	t.Setenv("GOOS", runtime.GOOS)
+	t.Setenv("GOARCH", runtime.GOARCH)
 	host := runtime.GOOS + "/" + runtime.GOARCH
 	if !slices.Contains(listTargets(), host) {
 		t.Skipf("host target %s is not one of the listed targets", host)
@@ -558,8 +560,10 @@ func TestResolvePackageGraphFollowsGoEnvPlatform(t *testing.T) {
 	goenv := filepath.Join(t.TempDir(), "goenv")
 	write(t, goenv, "GOOS="+other+"\nCGO_ENABLED=0\n")
 	t.Setenv("GOENV", goenv)
-	// A non-empty CGO_ENABLED in the environment (often exported for go test -race) overrides the GOENV file; an empty
-	// one falls through to it. hostTarget clears GOOS and GOARCH the same way.
+	// A non-empty variable in the environment overrides the GOENV file; an empty one falls through to it. GOOS and
+	// CGO_ENABLED (often exported for go test -race) are cleared so that the file's values apply; GOARCH stays as
+	// hostTarget set it, so the platform is the other GOOS on the test binary's architecture.
+	t.Setenv("GOOS", "")
 	t.Setenv("CGO_ENABLED", "")
 
 	g, _, err := Resolve(context.Background(), filepath.Join(mainDir, "go.mod"), false)

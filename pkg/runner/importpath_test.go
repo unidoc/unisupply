@@ -156,12 +156,14 @@ func TestAddImportPaths_MergedNote(t *testing.T) {
 	}
 }
 
-// importHostTarget is the "goos/goarch" a scan on this machine reports, with the environment overrides cleared. It
-// skips the test when the host is not one of the targets the resolver lists, because the graph is kept for those only.
+// importHostTarget is the "goos/goarch" the test binary was built for. It sets GOOS and GOARCH to it, so that the
+// platform go env resolves for the graph is the one the stub scan reports; with them cleared go env prints the
+// toolchain's own platform, which differs in a cross-arch run (GOARCH=amd64 go test on an arm64 Mac). It skips the
+// test when the target is not one the resolver lists, because the graph is kept for those only.
 func importHostTarget(t *testing.T) string {
 	t.Helper()
-	t.Setenv("GOOS", "")
-	t.Setenv("GOARCH", "")
+	t.Setenv("GOOS", runtime.GOOS)
+	t.Setenv("GOARCH", runtime.GOARCH)
 	host := runtime.GOOS + "/" + runtime.GOARCH
 	if !slices.Contains([]string{"darwin", "linux", "windows"}, runtime.GOOS) || !slices.Contains([]string{"amd64", "arm64"}, runtime.GOARCH) {
 		t.Skipf("host target %s is not one the resolver lists", host)
