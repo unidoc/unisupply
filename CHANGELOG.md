@@ -7,6 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 <!-- Add new entries here as they land on `development`. -->
 
+## [0.10.0] - 2026-12-03
+
 ### New Features
 
 #### Each finding says whether its call path was checked
@@ -133,6 +135,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   through UniPDF. `gopkg.in/yaml.v3` is no longer compiled in: it stays in the module graph through logrus and unichart,
   so unisupply's own grade moves from B (archived dependency, 20) to A (archived, not compiled in, 10). Its NOTICE text is
   removed from `NOTICE` (#192).
+- Upgraded `github.com/spf13/pflag` `v1.0.10` → `v1.1.0`, `golang.org/x/sys` `v0.49.0` → `v0.50.0`, `golang.org/x/mod`
+  `v0.42.0` → `v0.43.0` and `golang.org/x/term` `v0.47.0` → `v0.48.0` (direct). None of these upgrades clears an
+  advisory: the weekly scan of v0.9.0 reports only GO-2026-5932, in `golang.org/x/crypto` (#183, #185).
+
+#### Documentation
+
+- **The repository's `SECURITY.md` is removed.** Vulnerability reporting and supported versions are now covered by the
+  UniDoc organization's [security policy](https://github.com/unidoc/.github/blob/master/SECURITY.md), which the README
+  links to. The test that checked the README against `SECURITY.md` is removed with it (#170).
 
 #### Behaviour changes for existing callers
 
@@ -1590,7 +1601,8 @@ First public release, production-ready for supply chain enforcement in CI/CD pip
 - All GitHub API calls use `GITHUB_TOKEN` when present to prevent
   unauthenticated rate-limit abuse.
 
-[Unreleased]: https://github.com/unidoc/unisupply/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/unidoc/unisupply/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/unidoc/unisupply/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/unidoc/unisupply/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/unidoc/unisupply/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/unidoc/unisupply/compare/v0.6.0...v0.7.0
