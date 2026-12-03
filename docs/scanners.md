@@ -1,6 +1,6 @@
 # Scanners
 
-> **Grading v2.** The published result is the letter described in [grading.md](grading.md); policy gates read the
+> **Grading (rules version 3).** The published result is the letter described in [grading.md](grading.md); policy gates read the
 > letter. This page describes the scanners, their data and their limits, and what each signal does to the grade. The
 > scorer's old 0-100 risk score and headline are not published in any output; what is left of them is kept short under
 > [Internal scorer (not published)](#internal-scorer-not-published) at the end.
@@ -110,7 +110,9 @@ govulncheck's output order.
 advisory in that module, sorted and without duplicates. govulncheck emits one
 finding per vulnerable symbol while `call_path` keeps only one path, so this is
 where the other symbols remain visible. It holds at most 20 entries, the first
-20 in sorted order.
+20 in sorted order; `called_symbols_total` gives the count before the cut, and
+the list is partial when the total is larger (an analysis stored before this
+field existed has no total, and its list is shown as complete).
 
 The text and PDF reports show this under each called finding as
 `Reached via: example.com/u1repro.main (main.go:13) → golang.org/x/crypto/ssh/agent.keyring.Add`.
@@ -125,12 +127,58 @@ places that call the vulnerable code is not in its output; any number derived
 from it would be a lower bound that reads like an exact count. Neither
 `call_trace` nor `called_symbols` affects scoring or policy.
 
+For `imported` findings the JSON report carries `import_path` instead: the
+shortest chain of imports from one of the project's own packages (the first
+entry) to a vulnerable package of the advisory (the last entry), for example
+`example.com/app/cmd/app`, `github.com/some/dep`, `golang.org/x/net/html`. It is
+on `dependencies[].vulnerabilities[]`, `stdlib_vulnerabilities[]` and the stored
+analysis (`--analysis-out`), and only when `reachability` is `"imported"`.
+
+- **Where the graph comes from.** The production package graph (no test files)
+  of the scan's platform, `scan.platform`, taken from the `go list -deps` runs
+  that classify build membership (see "How it is classified" below). Those runs
+  list the platform with `CGO_ENABLED=0` and with `CGO_ENABLED=1`; the chain uses
+  the listing of the setting the go command resolves in the project (`go env
+  CGO_ENABLED`, which is 0 without a C compiler), the one govulncheck inherits,
+  so it is the graph govulncheck analysed and does not run through a
+  `//go:build cgo` file the scan did not compile. If that listing failed or
+  listed no package, or the setting could not be read, the union of both
+  listings is used instead, and when a finding's chain comes from it a project
+  note says so and why: the chain may then run through a file the scan did not
+  compile. No extra `go list` run is
+  made for the graph. The platform and the setting are read in one `go env -json
+  GOOS GOARCH CGO_ENABLED` call in the project before the listings (shown in
+  `--network-log`, since it can be the command that downloads the toolchain
+  go.mod names); when it fails, the platform is `GOOS`/`GOARCH` or the running
+  binary's.
+- **Which chain.** The shortest. Equally short chains are ordered by package
+  path (the roots first, then each package's imports, both sorted), so the same
+  tree always gives the same chain. When an advisory names several vulnerable
+  packages, the chain leads to the nearest one, and its last entry says which.
+- **When it is absent.** With `--direct-only`; when the package listing is
+  unavailable or failed for the scan's platform (for example `--offline` with a
+  cold module cache; a listing that only partly succeeded can also leave a
+  finding without a chain, or give one longer than the shortest); when the scan's platform is not one of the six
+  targets that are listed (darwin, linux or windows on amd64 or arm64, so not
+  `GOOS=freebsd` or `linux/386`); and on a finding that is `called` or
+  `required`.
+- **A static-analysis limit.** Like `reachability`, the chain comes from the
+  packages `go list` sees for that platform. An import behind a custom build tag
+  and a plugin loaded at run time are not seen.
+
+The text and PDF reports show it where a called finding shows `Reached via:`, as
+`Imported via: example.com/app/cmd/app → github.com/some/dep → golang.org/x/net/html`.
+A chain of more than 8 entries is cut to its first entry, `...` and its last six;
+the JSON report keeps the whole chain. The PDF separates entries with ` > `, as
+it does for `Reached via:`. `import_path` does not affect scoring or policy.
+
 #### Grade effect
 
 Reachability picks the column of the vulnerability table in [grading.md](grading.md#vulnerability-score):
 
 - `called` (or absent, or not determined): scored as called. The finding says when the tier was assumed.
-- `imported`: scored lower and capped at 50, so imported code alone can reach C but never D or F.
+- `imported`: scored lower and capped at 50 (C). Only the overdue weight, +5 for a fix that has been available for 60 days or more,
+  lifts an imported row to D (an imported high is then 54); imported code never reaches F on its own.
 - `required`: the module is in the graph but no package of it is built. The finding is shown and **not graded**.
 
 A confirmed test-only row halves the vulnerability score (capped at 50), and a module confirmed outside the build is
@@ -176,13 +224,13 @@ dependency, so each report lists them separately, in the same order (sorted by
 advisory ID) and with the same evidence as a dependency vulnerability:
 
 - **Text report:** the `STDLIB VULNERABILITIES` section, with `Fixed in:`,
-  `Reached via:` and, when more than one symbol is called,
-  `Vulnerable symbols called:` lines.
+  `Reached via:` (or, for an imported finding, `Imported via:`) and, when more
+  than one symbol is called, `Vulnerable symbols called:` lines.
 - **JSON report:** a top-level `stdlib_vulnerabilities` array after
   `dependencies`, omitted when there are none. Entries have the shape of a
   dependency's `vulnerabilities` entries, including `reachability`,
-  `call_path`, `call_trace`, `called_symbols` and the EPSS and KEV fields, but
-  never `severity_scored`.
+  `call_path`, `call_trace`, `called_symbols`, `import_path` and the EPSS and
+  KEV fields, but never `severity_scored`.
 - **PDF report:** a "Standard Library Vulnerabilities" section on its own page,
   before the vulnerability ID alias appendix, with the same per-vulnerability
   lines as a dependency block.
@@ -260,6 +308,29 @@ estimated (`C*`) when it rests on that estimate. Only the label differs; the tex
 `[enrichment_failed]` and `[severity_unpublished]`, and the PDF lists unscored
 advisories in a separate Data-quality note. Unscored advisories are rechecked
 after one hour.
+
+**A lookup by ID alone.** `VulnEnricher.LookupAdvisory` resolves an advisory in
+the same order, from its ID only: the aliases it follows in steps 2 to 4 are
+those of OSV's own record of the ID, not any the caller passes. Unlike the
+scan's lookup, a 404 on the ID's own OSV record, or an answer that is the record
+of another ID, is a failed lookup, not an answer. A record of another ID is
+cached for a day, like an answer with a severity, since it does not change from
+one hour to the next; a 404 is cached for an hour like other failures, since OSV
+may not have taken a new advisory in yet. Its answers are kept in their own
+cache files (`id-<ID>.json`), with OSV's aliases, so a cache hit has them too,
+and the scan's cache entries are neither read nor changed by it. Every cache
+entry, the alias entries included, is written atomically (a temporary file
+renamed into place), and a lookup cut off by its context (the caller's deadline)
+is not cached. `VulnEnricher.CachedAdvisory` gives the same answer from the
+cache alone, without a request, and `scanner.ValidVulnID` says whether an ID may
+be looked up. The answer (`scanner.AdvisoryAnswer`) carries the time of the
+lookup, which a cached answer keeps. This is what `runner.Grade` uses when the
+lookups are made at grade time (see "Advisory lookups in a grade" in
+`docs/grading.md`). With `runner.Options.SkipAdvisoryLookups`
+(`VulnScanOptions.SkipAdvisoryLookups`) the scan makes none of the lookups on
+this page, and returns every finding without a severity, a severity source, an
+enrichment state, EPSS or known-exploited fields
+(`scanner.ClearAdvisoryAnswer`).
 
 **NVD pacing and retries.** NVD lookups are paced process-wide: at most 5
 requests per 30 seconds without a key (one every 6.2 s) and 50 with one (one
@@ -371,7 +442,10 @@ Every CVE is enriched with two real-world exploitation signals:
 
 Both are keyed by CVE ID: for `GO-*`/`GHSA-*` vulns the first `CVE-*` alias
 is used. Vulnerabilities without a CVE alias (common for fresh Go advisories)
-have no threat-intel data — that is expected, not an error.
+have no threat-intel data — that is expected, not an error. When the lookups are
+made at grade time, the CVE is the one in OSV's record of the advisory or in
+the stored fact, and the catalog is loaded by the grade (see "Advisory lookups
+in a grade" in `docs/grading.md`).
 
 **Field-presence semantics.** `epss_score` absent means EPSS has no score for
 that CVE (a normal gap — EPSS does not score every CVE), the lookup failed, or
@@ -407,11 +481,15 @@ then Pending `known_exploited` if a reached finding with a CVE could be on the l
 ### Scan details
 
 The vulnerability scan records what it ran with (`scanner.ScanInfo`, `Result.ScanInfo`):
-the platform (`goos/goarch`, from `GOOS`/`GOARCH` or the running binary), the Go
+the platform (`goos/goarch` as `go env` resolves it in the project, which counts a
+`go env -w` setting and the toolchain's own platform; from `GOOS`/`GOARCH` or the
+running binary when `go env` fails), the Go
 version, the govulncheck version and the vulnerability database with its
 last-modified time. The govulncheck version is that of `golang.org/x/vuln` in the
-binary's build info (govulncheck runs in-process, so its own `scanner_version`
-would be unisupply's version); it is left out when the build info does not list it.
+binary's build info (govulncheck runs in a child process of the same unisupply
+binary, or in-process for a library host that does not call
+`scanner.RunVulnChildIfRequested`, so its own `scanner_version` would be
+unisupply's version); it is left out when the build info does not list it.
 The database fields come from govulncheck's leading `config` message; output
 without that message leaves them empty.
 

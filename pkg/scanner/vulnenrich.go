@@ -37,6 +37,13 @@ const (
 	// treated as cache misses, providing a one-time self-healing invalidation.
 	currentCacheVersion = 1
 
+	// idCacheVersion is the same for the entries of lookups by ID, which have their own files.
+	idCacheVersion = 1
+
+	// maxRecordAliases caps the aliases kept from one OSV record. A Go advisory lists a handful; the cap only bounds what a
+	// malformed record can make the cache and a facts store keep.
+	maxRecordAliases = 64
+
 	// maxAliasLookups caps OSV alias requests per advisory. One OSV CVE record
 	// can list over 150 cross-references, and only v.Aliases is walked, but a
 	// hostile or malformed alias list must still not fan out unbounded.
@@ -174,7 +181,129 @@ func (e *VulnEnricher) usingFallbackCache() bool {
 // "UNKNOWN". It returns any warnings generated (cache fallback, ID rejection,
 // network failures). The Vulnerability is mutated in place.
 func (e *VulnEnricher) Enrich(ctx context.Context, v *Vulnerability) []string {
-	var warnings []string
+	warnings, _ := e.enrich(ctx, v, false, false)
+	return warnings
+}
+
+// AdvisoryAnswer is what LookupAdvisory found for one advisory ID.
+type AdvisoryAnswer struct {
+	ID string
+	// Severity is CRITICAL, HIGH, MEDIUM or LOW, and empty when no source published one or the lookup failed.
+	Severity string
+	// Source is "osv", "nvd" or "ghsa" for a severity, "unscored" when every source answered and none published one, and
+	// "none" when the lookup failed.
+	Source string
+	// SeverityAlias is the alias whose OSV record supplied the severity, when it was not the advisory's own record.
+	SeverityAlias string
+	// Record is true when OSV answered with a record of ID; Aliases are then that record's GHSA and CVE aliases (validated,
+	// possibly none), never the caller's. When Record is false nothing is known of the aliases.
+	Record  bool
+	Aliases []string
+	// PublishedAt is the publication date of the record that answered, when it gave one.
+	PublishedAt *time.Time
+	// Failed is true when the lookup did not give an answer: a source did not answer, OSV has no record of ID, or the ID
+	// is malformed. Errors then says why, in the words of Vulnerability.EnrichmentErrors.
+	Failed bool
+	Errors []string
+	// Cached is true when the answer came from the disk cache: no request was made.
+	Cached bool
+	// FetchedAt is when the answer was looked up: the time of the request, or, for an answer from the disk cache, the time
+	// of the lookup that wrote the cache entry. Zero for a malformed ID.
+	FetchedAt time.Time
+}
+
+// CVE is the CVE ID the known-exploited and EPSS catalogs are read by: the ID itself when it is a CVE, otherwise the first
+// CVE alias of OSV's record. Empty when there is none.
+func (a *AdvisoryAnswer) CVE() string {
+	return CVEAlias(&Vulnerability{ID: a.ID, Aliases: a.Aliases})
+}
+
+// ValidVulnID reports whether id is an advisory ID a lookup may be made for: GO-, CVE- or GHSA- followed by letters, digits
+// and ".-_", at most 100 characters.
+func ValidVulnID(id string) bool { return validateVulnID(id) }
+
+// LookupAdvisory looks up the severity of the advisory with the given ID, in the same order and with the same cache as
+// Enrich, but from the ID alone: the aliases it follows (GHSA and CVE records on OSV, then NVD and GitHub by CVE) are those
+// of OSV's own record of the ID, so whoever asks cannot choose what is looked up, or later stored, under the ID. Unlike
+// Enrich, a 404 on the ID's own OSV record is a failed lookup: with no record there is nothing to follow, and an invented ID
+// must not read as an advisory nobody has scored. A malformed ID is a failed lookup and makes no request.
+func (e *VulnEnricher) LookupAdvisory(ctx context.Context, id string) (a AdvisoryAnswer, warnings []string) {
+	v := Vulnerability{ID: id, Severity: "UNKNOWN"}
+	warnings, out := e.enrich(ctx, &v, true, false)
+	return answerOf(id, &v, out), warnings
+}
+
+// CachedAdvisory is LookupAdvisory's answer when the disk cache has one, with the same rules, and makes no request. ok is false
+// when the cache has no fresh entry for id (or id is malformed).
+func (e *VulnEnricher) CachedAdvisory(id string) (a AdvisoryAnswer, ok bool) {
+	v := Vulnerability{ID: id, Severity: "UNKNOWN"}
+	_, out := e.enrich(context.Background(), &v, true, true)
+	if !out.cached {
+		return a, false
+	}
+	return answerOf(id, &v, out), true
+}
+
+// answerOf is the AdvisoryAnswer for the state enrich left on v.
+func answerOf(id string, v *Vulnerability, out enrichOutcome) (a AdvisoryAnswer) {
+	a = AdvisoryAnswer{ID: id, Record: out.record, Aliases: v.Aliases, PublishedAt: v.PublishedAt, SeverityAlias: v.SeverityAlias,
+		Cached: out.cached, FetchedAt: out.fetchedAt}
+	switch {
+	case !v.EnrichmentAttempted:
+		a.Failed, a.Source = true, "none"
+		a.Errors = []string{"severity lookup refused the malformed ID " + strconv.Quote(id)}
+	case v.EnrichmentFailed:
+		a.Failed, a.Source, a.Errors = true, "none", v.EnrichmentErrors
+	case v.SeveritySource == "unscored":
+		a.Source = "unscored"
+	default:
+		a.Severity, a.Source = v.Severity, v.SeveritySource
+	}
+	return a
+}
+
+// sourceNoRecord and sourceOtherRecord are the cache entry's Source when LookupAdvisory found no OSV record of the ID, or a
+// record of another ID. Only lookups by ID write them, into their own cache file.
+const (
+	sourceNoRecord    = "no_record"
+	sourceOtherRecord = "other_record"
+)
+
+// noRecordReason is the failure reason of a lookup whose ID OSV has no record of, otherRecordReason that of one whose OSV
+// answer is the record of another ID, and osvNoAnswerReason that of one whose OSV record could not be read.
+const (
+	noRecordReason    = "OSV has no record of the advisory"
+	otherRecordReason = "OSV answered with the record of another advisory"
+	osvNoAnswerReason = "OSV did not answer"
+)
+
+// failLookup marks v's severity lookup as failed for the reason and returns the message for the warnings.
+func failLookup(v *Vulnerability, rateLimited bool, reason string) string {
+	markEnrichmentFailed(v)
+	msg := failureMessage(v.ID, rateLimited, reason)
+	v.EnrichmentErrors = []string{msg}
+	return msg
+}
+
+// isAnswer reports whether a cache entry holds an answer (a severity or "unscored") rather than a failure.
+func isAnswer(r *enrichResult) bool {
+	return r.Severity != "" || r.Source == "unscored"
+}
+
+// enrichOutcome is what enrich tells LookupAdvisory besides the warnings: whether the answer came from the cache (no request
+// was made) and whether OSV had a record of the ID.
+type enrichOutcome struct {
+	cached, record bool
+	fetchedAt      time.Time // when the answer was looked up (the cache entry's time on a hit)
+}
+
+// enrich is Enrich. With idOnly, v's own aliases are ignored and those of OSV's record of v.ID are used (and set on v), and a
+// 404 on that record, or a record of another ID, is a failed lookup. With cacheOnly it stops after the cache: out.cached says
+// whether it had an answer.
+func (e *VulnEnricher) enrich(ctx context.Context, v *Vulnerability, idOnly, cacheOnly bool) (warnings []string, out enrichOutcome) {
+	if idOnly {
+		v.Aliases = nil
+	}
 
 	if e.usingFallbackCache() {
 		warnings = append(warnings,
@@ -184,21 +313,32 @@ func (e *VulnEnricher) Enrich(ctx context.Context, v *Vulnerability) []string {
 
 	// Only enrich when severity is absent or UNKNOWN.
 	if v.Severity != "" && v.Severity != "UNKNOWN" {
-		return warnings
+		return warnings, out
 	}
 
 	if !validateVulnID(v.ID) {
 		warnings = append(warnings,
 			fmt.Sprintf("vuln enrichment: rejected malformed ID %q; severity remains UNKNOWN", v.ID),
 		)
-		return warnings
+		return warnings, out
 	}
 
 	v.EnrichmentAttempted = true
 
-	// Try cache first.
-	if cached, ok := e.loadCache(v.ID); ok {
+	// Try the cache first. A lookup by ID has its own cache file, so it never reads an answer that rested on aliases the
+	// caller supplied, and it never changes what Enrich reads.
+	if cached, at, ok := e.loadCache(v.ID, idOnly); ok {
+		out.cached, out.fetchedAt = true, at
+		if idOnly && cached != nil {
+			v.Aliases, out.record = cached.Aliases, cached.OSVRecord
+		}
 		switch {
+		case idOnly && cached != nil && cached.Source == sourceNoRecord:
+			warnings = append(warnings, failLookup(v, false, noRecordReason))
+		case idOnly && cached != nil && (cached.Source == sourceOtherRecord || (isAnswer(cached) && (!cached.OSVRecord || cached.RecordID != v.ID))):
+			// An answer is served only when it came from OSV's record of exactly this ID.
+			v.Aliases, out.record = nil, false
+			warnings = append(warnings, failLookup(v, false, otherRecordReason))
 		case cached != nil && cached.Source == "unscored":
 			// Checked before the failure test: an unscored entry has an empty
 			// Severity and would otherwise be misread as a cached failure.
@@ -218,8 +358,12 @@ func (e *VulnEnricher) Enrich(ctx context.Context, v *Vulnerability) []string {
 		default:
 			e.applyEnrichResult(v, cached)
 		}
-		return warnings
+		return warnings, out
 	}
+	if cacheOnly {
+		return warnings, out
+	}
+	out.fetchedAt = e.now()
 
 	// allAnswered records whether every source consulted answered
 	// authoritatively: OSV with 200 or 404, NVD and GitHub with 200. Only then
@@ -234,11 +378,55 @@ func (e *VulnEnricher) Enrich(ctx context.Context, v *Vulnerability) []string {
 	if !ok {
 		allAnswered = false
 	}
+	// Every cache entry keeps the aliases of OSV's own record, whichever tier answered, so a cache hit has them too.
+	var osvAliases []string
+	if osvResult != nil {
+		osvAliases = osvResult.Aliases
+	}
+	// OSV answered 404 on the advisory's own record.
+	noRecord := ok && osvResult == nil
+	recordID := ""
+	if osvResult != nil {
+		recordID = osvResult.RecordID
+	}
+	out.record = osvResult != nil
+	if idOnly {
+		v.Aliases = osvAliases
+	}
+	save := func(r *enrichResult) {
+		c := *r
+		if idOnly {
+			c.Aliases, c.OSVRecord, c.RecordID = osvAliases, osvResult != nil, recordID
+		} else {
+			// Enrich's entries are as they were before the lookups by ID
+			c.Aliases, c.OSVRecord, c.RecordID = nil, false, ""
+		}
+		e.saveCache(v.ID, &c, idOnly)
+	}
+	if idOnly && noRecord {
+		save(&enrichResult{Source: sourceNoRecord, FailReason: noRecordReason})
+		return append(warnings, failLookup(v, false, noRecordReason)), out
+	}
+	if idOnly && osvResult == nil {
+		// OSV did not answer: without the ID's own record there are no aliases to follow, and an answer from NVD by the ID
+		// itself would rest on no record of it (and be refused when read back from the cache). A failed lookup, cached like
+		// any other failure unless its context ended.
+		if ctx.Err() == nil {
+			save(&enrichResult{Source: "none", FailReason: osvNoAnswerReason})
+		}
+		return append(warnings, failLookup(v, false, osvNoAnswerReason)), out
+	}
+	if idOnly && osvResult != nil && recordID != v.ID {
+		// A record of another advisory is not this one's answer: a failed lookup, cached for a day (see loadCache).
+		v.Aliases, out.record = nil, false
+		e.saveCache(v.ID, &enrichResult{Source: sourceOtherRecord, FailReason: otherRecordReason, RecordID: recordID}, true)
+		return append(warnings, failLookup(v, false, otherRecordReason)), out
+	}
 
 	if osvResult != nil && osvResult.Severity != "" {
-		e.saveCache(v.ID, osvResult)
+		save(osvResult)
 		e.applyEnrichResult(v, osvResult)
-		return warnings
+		return warnings, out
 	}
 
 	// OSV alias records (GHSA first, then CVE) before NVD and GitHub.
@@ -253,9 +441,9 @@ func (e *VulnEnricher) Enrich(ctx context.Context, v *Vulnerability) []string {
 			aliasResult.PublishedAt = osvResult.PublishedAt
 			aliasResult.ModifiedAt = osvResult.ModifiedAt
 		}
-		e.saveCache(v.ID, aliasResult)
+		save(aliasResult)
 		e.applyEnrichResult(v, aliasResult)
-		return warnings
+		return warnings, out
 	}
 
 	// Find a CVE alias for NVD and GitHub Advisory lookups.
@@ -286,9 +474,9 @@ func (e *VulnEnricher) Enrich(ctx context.Context, v *Vulnerability) []string {
 		}
 
 		if nvdResult != nil && nvdResult.Severity != "" {
-			e.saveCache(v.ID, nvdResult)
+			save(nvdResult)
 			e.applyEnrichResult(v, nvdResult)
-			return warnings
+			return warnings, out
 		}
 
 		// GitHub Advisory lookup by CVE ID (?cve_id= endpoint).
@@ -300,23 +488,25 @@ func (e *VulnEnricher) Enrich(ctx context.Context, v *Vulnerability) []string {
 		}
 
 		if ghsaResult != nil && ghsaResult.Severity != "" {
-			e.saveCache(v.ID, ghsaResult)
+			save(ghsaResult)
 			e.applyEnrichResult(v, ghsaResult)
-			return warnings
+			return warnings, out
 		}
 	}
 
 	// No tier produced a severity. When every source consulted answered, no
 	// severity is published anywhere we look: report it as unscored.
 	if allAnswered {
-		e.saveCache(v.ID, &enrichResult{Source: "unscored"})
+		save(&enrichResult{Source: "unscored"})
 		markUnscored(v)
 		warnings = append(warnings, unscoredMessage(v.ID))
-		return warnings
+		return warnings, out
 	}
 
 	// A lookup failed — cache the failure for 1h so transient outages don't
 	// hammer three APIs on every scan, and apply the failure state to the vuln.
+	// A lookup cut off by its context (the caller's deadline) is not cached:
+	// the sources did not fail, and the next lookup asks again.
 	failureResult := &enrichResult{Source: "none"}
 	reason := ""
 	if nvdFail != nil {
@@ -324,12 +514,11 @@ func (e *VulnEnricher) Enrich(ctx context.Context, v *Vulnerability) []string {
 		failureResult.FailReason = nvdFail.reason
 		reason = nvdFail.reason
 	}
-	e.saveCache(v.ID, failureResult)
-	markEnrichmentFailed(v)
-	msg := failureMessage(v.ID, failureResult.RateLimited, reason)
-	v.EnrichmentErrors = []string{msg}
-	warnings = append(warnings, msg)
-	return warnings
+	if ctx.Err() == nil {
+		save(failureResult)
+	}
+	warnings = append(warnings, failLookup(v, failureResult.RateLimited, reason))
+	return warnings, out
 }
 
 // aliasCandidates returns the aliases of v to look up on OSV: GHSA-* first,
@@ -442,6 +631,12 @@ type enrichResult struct {
 	SeverityAlias string     `json:"severity_alias,omitempty"`
 	PublishedAt   *time.Time `json:"published_at,omitempty"`
 	ModifiedAt    *time.Time `json:"modified_at,omitempty"`
+	// Aliases are those of OSV's own record of the advisory's ID (see recordAliases), and OSVRecord says OSV answered with
+	// that record. Only the entries of a lookup by ID carry them.
+	Aliases   []string `json:"aliases,omitempty"`
+	OSVRecord bool     `json:"osv_record,omitempty"`
+	// RecordID is the id OSV's record of the advisory gives itself; LookupAdvisory does not use a record of another ID.
+	RecordID string `json:"record_id,omitempty"`
 }
 
 // applyEnrichResult copies enrichResult fields into v. DaysUnpatched is
@@ -494,9 +689,10 @@ func validateVulnID(id string) bool {
 // osvResponse is a partial decode of the OSV API vulnerability object.
 // Only fields needed for severity enrichment are captured.
 type osvResponse struct {
-	ID        string `json:"id"`
-	Published string `json:"published"`
-	Modified  string `json:"modified"`
+	ID        string   `json:"id"`
+	Aliases   []string `json:"aliases"`
+	Published string   `json:"published"`
+	Modified  string   `json:"modified"`
 	// severity is an array of CVSS entries in the OSV schema v1.3+
 	Severity []struct {
 		Type  string `json:"type"`
@@ -562,7 +758,7 @@ func (e *VulnEnricher) fetchOSV(ctx context.Context, id string) (result *enrichR
 		return nil, false, warnings
 	}
 
-	result = &enrichResult{Severity: osv.severityTier()}
+	result = &enrichResult{Severity: osv.severityTier(), Aliases: recordAliases(id, osv.Aliases), RecordID: osv.ID}
 
 	if osv.Published != "" {
 		if t, err := time.Parse(time.RFC3339, osv.Published); err == nil {
@@ -577,6 +773,23 @@ func (e *VulnEnricher) fetchOSV(ctx context.Context, id string) (result *enrichR
 
 	result.Source = "osv"
 	return result, true, warnings
+}
+
+// recordAliases is the GHSA and CVE aliases of an OSV record of id: validated, without id itself or duplicates, sorted, at
+// most maxRecordAliases.
+func recordAliases(id string, aliases []string) []string {
+	var out []string
+	for _, a := range aliases {
+		if a == id || !validateVulnID(a) || (!strings.HasPrefix(a, "GHSA-") && !strings.HasPrefix(a, "CVE-")) || slices.Contains(out, a) {
+			continue
+		}
+		out = append(out, a)
+	}
+	sort.Strings(out)
+	if len(out) > maxRecordAliases {
+		out = out[:maxRecordAliases]
+	}
+	return out
 }
 
 // ghsaResponse is a partial decode of a single GitHub Advisory API record.
@@ -736,9 +949,13 @@ type vulnCacheEntry struct {
 	Result    *enrichResult `json:"result"`
 }
 
-// cacheFilePath returns the path for a given vulnerability ID.
-// The ID has already been validated, so it only contains safe characters.
-func (e *VulnEnricher) cacheFilePath(id string) string {
+// cacheFilePath returns the path for a given vulnerability ID. A lookup by ID (byID) keeps its entries in its own file,
+// whose "id-" prefix, like the alias cache's "osv-", keeps it disjoint from the per-advisory files. The ID has already
+// been validated, so it only contains safe characters.
+func (e *VulnEnricher) cacheFilePath(id string, byID bool) string {
+	if byID {
+		return filepath.Join(e.cacheDir, "id-"+id+".json")
+	}
 	return filepath.Join(e.cacheDir, id+".json")
 }
 
@@ -748,31 +965,40 @@ func (e *VulnEnricher) ensureCacheDir() error {
 	return os.MkdirAll(e.cacheDir, cacheDirMode)
 }
 
-// loadCache returns a cached enrichResult if one exists and is still within its
-// TTL (24h for successes, 1h for failures and unscored answers). Returns
-// (nil, false) on any miss or error, including a version mismatch — which acts
+// loadCache returns a cached enrichResult, with the time its entry was written, if one exists and is still within its
+// TTL (24h for successes and for another ID's record, 1h for other failures and unscored answers). Returns
+// ok false on any miss or error, including a version mismatch — which acts
 // as a one-time self-healing invalidation when the on-disk shape changes.
-func (e *VulnEnricher) loadCache(id string) (*enrichResult, bool) {
-	path := e.cacheFilePath(id)
+func (e *VulnEnricher) loadCache(id string, byID bool) (res *enrichResult, fetchedAt time.Time, ok bool) {
+	version := currentCacheVersion
+	if byID {
+		version = idCacheVersion
+	}
+	path := e.cacheFilePath(id, byID)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 
 	var entry vulnCacheEntry
 	if err := json.Unmarshal(data, &entry); err != nil {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 
-	if entry.Version != currentCacheVersion {
-		return nil, false
+	if entry.Version != version {
+		return nil, time.Time{}, false
 	}
 
 	// Failures and unscored answers share the short TTL. Unscored is an
 	// answer, but a fresh advisory's score is often published within days,
-	// and rechecking hourly picks it up sooner.
+	// and rechecking hourly picks it up sooner. A lookup by ID answered with
+	// the record of another ID keeps the long TTL: that does not change from
+	// one hour to the next. A 404 on the ID's own record keeps the short one,
+	// since OSV may not have taken a new advisory in yet.
 	ttl := cacheTTL
-	if entry.Result == nil || entry.Result.Source == "none" || entry.Result.Source == "unscored" || entry.Result.Severity == "" {
+	switch {
+	case entry.Result != nil && entry.Result.Source == sourceOtherRecord:
+	case entry.Result == nil || entry.Result.Source == "none" || entry.Result.Source == "unscored" || entry.Result.Severity == "":
 		ttl = cacheFailTTL
 		if entry.Result != nil && entry.Result.Source == "none" && entry.Result.RateLimited {
 			ttl = cacheRateLimitFailTTL
@@ -780,20 +1006,24 @@ func (e *VulnEnricher) loadCache(id string) (*enrichResult, bool) {
 	}
 
 	if e.now().Sub(entry.FetchedAt) > ttl {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 
-	return entry.Result, true
+	return entry.Result, entry.FetchedAt, true
 }
 
-// saveCache persists an enrichResult to disk with mode 0600.
-func (e *VulnEnricher) saveCache(id string, result *enrichResult) {
+// saveCache persists an enrichResult to disk with writeCacheFile.
+func (e *VulnEnricher) saveCache(id string, result *enrichResult, byID bool) {
+	version := currentCacheVersion
+	if byID {
+		version = idCacheVersion
+	}
 	if err := e.ensureCacheDir(); err != nil {
 		return
 	}
 
 	entry := vulnCacheEntry{
-		Version:   currentCacheVersion,
+		Version:   version,
 		FetchedAt: e.now(),
 		Result:    result,
 	}
@@ -801,10 +1031,34 @@ func (e *VulnEnricher) saveCache(id string, result *enrichResult) {
 	if err != nil {
 		return
 	}
+	e.writeCacheFile(e.cacheFilePath(id, byID), data)
+}
 
-	path := e.cacheFilePath(id)
-	// Write with mode 0600 — cache files may contain API response data.
-	_ = os.WriteFile(path, data, cacheFileMode)
+// writeCacheFile writes data to path with mode 0600. It writes a temporary file in the cache directory and renames it, so a
+// reader never sees a partial entry.
+func (e *VulnEnricher) writeCacheFile(path string, data []byte) {
+	tmp, err := os.CreateTemp(e.cacheDir, "tmp-*")
+	if err != nil {
+		return
+	}
+	// The temporary file is 0600 on Unix; the mode is set explicitly because cache files may contain API response data.
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmp.Name())
+		return
+	}
+	if err := os.Chmod(tmp.Name(), cacheFileMode); err != nil {
+		_ = os.Remove(tmp.Name())
+		return
+	}
+	// A crash between the write and the rename leaves a tmp-* file behind, which is accepted.
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		_ = os.Remove(tmp.Name())
+	}
 }
 
 // --- Per-alias OSV cache ---
@@ -842,7 +1096,7 @@ func (e *VulnEnricher) loadAliasCache(alias string) (severity string, hit bool) 
 	return entry.Severity, true
 }
 
-// saveAliasCache persists an alias lookup result with mode 0600.
+// saveAliasCache persists an alias lookup result with writeCacheFile.
 func (e *VulnEnricher) saveAliasCache(alias, severity string) {
 	if err := e.ensureCacheDir(); err != nil {
 		return
@@ -855,5 +1109,5 @@ func (e *VulnEnricher) saveAliasCache(alias, severity string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(e.aliasCacheFilePath(alias), data, cacheFileMode)
+	e.writeCacheFile(e.aliasCacheFilePath(alias), data)
 }

@@ -431,3 +431,65 @@ func TestRegression_FixThatNeedsANewerGoIsSaidAndDoesNotChangeTheLetter(t *testi
 		t.Error("a release candidate is not a go directive")
 	}
 }
+
+// A failed severity lookup that cannot change the letter does not make the grade Pending, and the row says which advisories it
+// was graded without (severity_unknown). An unpublished severity is not listed: it is an estimate, not a failed lookup.
+func TestRegression_SeverityUnknownListsTheFailedLookups(t *testing.T) {
+	failed := fnd("GO-2026-0002", "", "called")
+	failed.SeverityLookupFailed = true
+	unscored := fnd("GO-2026-0003", "", "called")
+	r := run(Input{Self: self(), Deps: []Row{dep("example.com/x", fnd("GO-2026-0001", "CRITICAL", "called"), failed, unscored)}})
+	if r.Pending != nil || r.Letter != LetterF {
+		t.Fatalf("%+v %s", r.Pending, r.Letter)
+	}
+	x := row(t, r, "example.com/x")
+	if len(x.SeverityUnknown) != 1 || x.SeverityUnknown[0] != "GO-2026-0002" {
+		t.Errorf("severity_unknown = %v", x.SeverityUnknown)
+	}
+	if s := row(t, r, "example.com/app"); s.SeverityUnknown != nil {
+		t.Errorf("the module's own row: %v", s.SeverityUnknown)
+	}
+	b, _ := json.Marshal(x)
+	if !strings.Contains(string(b), `"severity_unknown":["GO-2026-0002"]`) {
+		t.Errorf("JSON = %s", b)
+	}
+	// with no failed lookup the field is absent
+	clean := run(Input{Self: self(), Deps: []Row{dep("example.com/y", fnd("GO-2026-0004", "LOW", "called"))}})
+	if b, _ := json.Marshal(clean.Rows); strings.Contains(string(b), "severity_unknown") {
+		t.Errorf("JSON = %s", b)
+	}
+}
+
+// A row on a Pending grade still lists its failed lookups, and an advisory whose alias supplied a severity is not listed.
+func TestRegression_SeverityUnknownOnPendingAndMerged(t *testing.T) {
+	failed := fnd("GO-2026-0005", "", "called")
+	failed.SeverityLookupFailed = true
+	r := run(Input{Self: self(), Deps: []Row{dep("example.com/x", failed)}})
+	if r.Pending == nil {
+		t.Fatalf("not pending: %s", r.Letter)
+	}
+	if x := row(t, r, "example.com/x"); len(x.SeverityUnknown) != 1 || x.SeverityUnknown[0] != "GO-2026-0005" {
+		t.Errorf("pending row: severity_unknown = %v", x.SeverityUnknown)
+	}
+
+	a := fnd("GHSA-aaaa-bbbb-cccc", "", "called")
+	a.Aliases, a.SeverityLookupFailed = []string{"CVE-2026-1"}, true
+	c := fnd("CVE-2026-1", "LOW", "called")
+	m := run(Input{Self: self(), Deps: []Row{dep("example.com/y", a, c)}})
+	if y := row(t, m, "example.com/y"); y.SeverityUnknown != nil {
+		t.Errorf("merged row: severity_unknown = %v", y.SeverityUnknown)
+	}
+}
+
+// The module's own row lists its own failed lookups.
+func TestRegression_SeverityUnknownOnTheOwnRow(t *testing.T) {
+	failed := fnd("GO-2026-0006", "", "called")
+	failed.Module, failed.SeverityLookupFailed = "example.com/app", true
+	r := run(Input{Self: self(failed), Deps: []Row{dep("example.com/x", fnd("GO-2026-0007", "CRITICAL", "called"))}})
+	if s := row(t, r, "example.com/app"); len(s.SeverityUnknown) != 1 || s.SeverityUnknown[0] != "GO-2026-0006" {
+		t.Errorf("the module's own row: severity_unknown = %v", s.SeverityUnknown)
+	}
+	if x := row(t, r, "example.com/x"); x.SeverityUnknown != nil {
+		t.Errorf("the dependency's row: %v", x.SeverityUnknown)
+	}
+}

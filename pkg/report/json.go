@@ -183,6 +183,10 @@ type JSONVuln struct {
 	FixPublishedAt      *time.Time `json:"fix_published_at,omitempty"`
 	DaysUnpatched       int        `json:"days_unpatched,omitempty"`
 	Reachability        string     `json:"reachability,omitempty"`
+	// CallPathChecked is true when govulncheck's called pass covered the finding, so Reachability is its verdict on the
+	// call path; false when only the imported pass ran (scan.called_pass "skipped": an "imported" finding may then be
+	// called) or the finding did not come from govulncheck.
+	CallPathChecked bool `json:"call_path_checked"`
 	// CallPath is one example of how the project reaches the vulnerable
 	// function (outermost frame first). Set only when Reachability is "called".
 	// Static-analysis evidence of reachability, not proof of exploitability.
@@ -191,9 +195,17 @@ type JSONVuln struct {
 	// with it. A file is relative to its own module's root, so read it together
 	// with the frame's module and version. Set only when Reachability is "called".
 	CallTrace []scanner.CallFrame `json:"call_trace,omitempty"`
-	// CalledSymbols lists every vulnerable symbol found called for this
-	// advisory (sorted, capped). Set only when Reachability is "called".
+	// ImportPath is the shortest chain of imports from one of the project's
+	// packages (first entry) to the vulnerable package (last entry). Set only
+	// when Reachability is "imported", for the scan's platform.
+	ImportPath []string `json:"import_path,omitempty"`
+	// CalledSymbols lists the vulnerable symbols found called for this
+	// advisory (sorted, at most 20). Set only when Reachability is "called".
 	CalledSymbols []string `json:"called_symbols,omitempty"`
+	// CalledSymbolsTotal is the number of distinct called symbols before the cut,
+	// set with CalledSymbols; the list is partial when it is larger. Omitted
+	// when 0.
+	CalledSymbolsTotal int `json:"called_symbols_total,omitempty"`
 	// SeveritySource is "osv", "nvd", "ghsa", "none" (a lookup failed), or
 	// "unscored" (every source consulted answered; none has published a severity).
 	// Empty when enrichment was not attempted (severity was known from govulncheck).
@@ -412,9 +424,12 @@ func toJSONVuln(v *scanner.Vulnerability) JSONVuln {
 		FixPublishedAt:      v.FixPublishedAt,
 		DaysUnpatched:       v.DaysUnpatched,
 		Reachability:        v.Reachability,
+		CallPathChecked:     v.CallPathChecked,
 		CallPath:            v.CallPath,
 		CallTrace:           v.CallTrace,
+		ImportPath:          v.ImportPath,
 		CalledSymbols:       v.CalledSymbols,
+		CalledSymbolsTotal:  v.CalledSymbolsTotal,
 		SeveritySource:      v.SeveritySource,
 		SeverityAlias:       v.SeverityAlias,
 		FixRequiresGo:       v.FixRequiresGo,

@@ -7,14 +7,16 @@ Thanks for your interest in `unisupply`. This document covers everything you
 need to land a change — local setup, day-to-day workflow, code style, and the
 PR process.
 
-For security issues, **do not** open a public issue or PR — see
-[SECURITY.md](SECURITY.md) for the private reporting channels.
+For security issues, **do not** open a public issue or PR — see our
+[security policy](https://github.com/unidoc/.github/blob/master/SECURITY.md) for the private reporting channels.
 
 ## Development setup
 
 You need:
 
-- **Go 1.26** or newer (the toolchain is pinned in `go.mod`).
+- **Go 1.26** or newer. The `go` line in `go.mod` names the exact patch release: with the
+  default `GOTOOLCHAIN=auto` the go command downloads it, with `GOTOOLCHAIN=local` your Go
+  must be at least that release.
 - **`just`** — the task runner used by every recipe in the [Justfile](Justfile).
   If you don't want to install it, run the underlying `go` commands directly;
   `just <recipe> --explain` (or just reading the Justfile) shows what they
@@ -135,7 +137,7 @@ follow the `GITHUB_TOKEN` pattern: env var first, flag second.
 Some dependencies ship their own `NOTICE` file (required by Apache 2.0 §4(d)).
 When they do, their attribution must appear in the repo-root `NOTICE` file with
 both the module path **and** the resolved version string (e.g.
-`gopkg.in/yaml.v3 v3.0.1`). CI enforces this automatically via the
+`go.yaml.in/yaml/v3 v3.0.5`). CI enforces this automatically via the
 `license-check` job.
 
 **If CI fails with `UNCOVERED NOTICE`:** open the `NOTICE` file of the flagged
@@ -157,4 +159,4 @@ version fails the same way as a missing entry.
 
 Open a GitHub Discussion for design questions or "is this a good idea"
 threads. Open an issue for concrete bugs or feature requests. For anything
-security-sensitive, see [SECURITY.md](SECURITY.md).
+security-sensitive, see our [security policy](https://github.com/unidoc/.github/blob/master/SECURITY.md).

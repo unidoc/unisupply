@@ -3,31 +3,43 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/unidoc/unisupply/pkg/netlog"
 )
 
 func TestGovulncheckEnv(t *testing.T) {
 	tests := []struct {
-		name    string
-		base    []string
-		version string
-		want    []string
+		name          string
+		base          []string
+		version       string
+		want          []string
+		wantInherited string // the inherited GOVERSION that differs from version
 	}{
-		{"appends", []string{"A=1", "B=2"}, "go1.25.0", []string{"A=1", "B=2", "GOVERSION=go1.25.0"}},
-		{"empty base", nil, "go1.25.0", []string{"GOVERSION=go1.25.0"}},
-		{"empty version", []string{"A=1"}, "", []string{"A=1"}},
-		{"existing GOVERSION wins", []string{"A=1", "GOVERSION=go1.20.0"}, "go1.25.0", []string{"A=1", "GOVERSION=go1.20.0"}},
-		{"similar prefix is not GOVERSION", []string{"GOVERSIONX=1"}, "go1.25.0", []string{"GOVERSIONX=1", "GOVERSION=go1.25.0"}},
+		{"appends", []string{"A=1", "B=2"}, "go1.25.0", []string{"A=1", "B=2", "GOVERSION=go1.25.0"}, ""},
+		{"empty base", nil, "go1.25.0", []string{"GOVERSION=go1.25.0"}, ""},
+		{"empty version", []string{"A=1"}, "", []string{"A=1"}, ""},
+		{"empty version keeps an inherited value", []string{"GOVERSION=go1.20.0"}, "", []string{"GOVERSION=go1.20.0"}, ""},
+		{"existing GOVERSION wins and is reported", []string{"A=1", "GOVERSION=go1.20.0"}, "go1.25.0", []string{"A=1", "GOVERSION=go1.20.0"}, "go1.20.0"},
+		{"existing GOVERSION equal to the project's", []string{"A=1", "GOVERSION=go1.25.0"}, "go1.25.0", []string{"A=1", "GOVERSION=go1.25.0"}, ""},
+		{"empty GOVERSION counts as unset", []string{"A=1", "GOVERSION=", "B=2"}, "go1.25.0", []string{"A=1", "B=2", "GOVERSION=go1.25.0"}, ""},
+		{"the last GOVERSION entry decides: empty last", []string{"GOVERSION=go1.20.0", "GOVERSION="}, "go1.25.0", []string{"GOVERSION=go1.25.0"}, ""},
+		{"the last GOVERSION entry decides: value last", []string{"GOVERSION=", "GOVERSION=go1.20.0"}, "go1.25.0", []string{"GOVERSION=", "GOVERSION=go1.20.0"}, "go1.20.0"},
+		{"similar prefix is not GOVERSION", []string{"GOVERSIONX=1"}, "go1.25.0", []string{"GOVERSIONX=1", "GOVERSION=go1.25.0"}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := govulncheckEnv(tt.base, tt.version)
+			got, inherited := govulncheckEnv(tt.base, tt.version)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("govulncheckEnv() = %v, want %v", got, tt.want)
+			}
+			if inherited != tt.wantInherited {
+				t.Errorf("govulncheckEnv() inherited = %q, want %q", inherited, tt.wantInherited)
 			}
 		})
 	}
@@ -39,7 +51,7 @@ func TestGovulncheckEnv_DoesNotAliasBase(t *testing.T) {
 	backing[0] = "A=1"
 	base := backing[:1]
 
-	got := govulncheckEnv(base, "go1.25.0")
+	got, _ := govulncheckEnv(base, "go1.25.0")
 	if len(base) != 1 || base[0] != "A=1" {
 		t.Errorf("base mutated: %v", base)
 	}
@@ -51,7 +63,7 @@ func TestGovulncheckEnv_DoesNotAliasBase(t *testing.T) {
 		t.Errorf("result shares memory with base: %v", base)
 	}
 
-	unchanged := govulncheckEnv(base, "")
+	unchanged, _ := govulncheckEnv(base, "")
 	unchanged[0] = "CHANGED=1"
 	if base[0] != "A=1" {
 		t.Errorf("unchanged copy shares memory with base: %v", base)
@@ -189,6 +201,31 @@ func TestResolveGoEnv_CgoEnabled(t *testing.T) {
 	}
 }
 
+// GOOS and GOARCH come from go env, so a `go env -w` setting (the GOENV file) counts when the environment sets neither.
+func TestResolveGoEnv_Platform(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOOS", "")
+	t.Setenv("GOARCH", "")
+	goenv := filepath.Join(t.TempDir(), "goenv")
+	if err := os.WriteFile(goenv, []byte("GOOS=plan9\nGOARCH=amd64\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOENV", goenv)
+	env, err := resolveGoEnv(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("resolveGoEnv: %v", err)
+	}
+	if env.goos != "plan9" || env.goarch != "amd64" {
+		t.Errorf("goos/goarch = %q/%q, want plan9/amd64 from the GOENV file", env.goos, env.goarch)
+	}
+	if got := scanPlatform(env, true); got != "plan9/amd64" {
+		t.Errorf("scanPlatform = %q, want plan9/amd64", got)
+	}
+}
+
 // GOMODCACHE comes from go env too, so a cache that the scan's environment moves shows in it.
 func TestResolveGoEnv_ModCache(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
@@ -216,6 +253,34 @@ func TestResolveGoEnv_EmptyDirUsesProcessDirectory(t *testing.T) {
 	}
 	if env.version == "" || env.root == "" {
 		t.Errorf("got empty values: %q, %q", env.version, env.root)
+	}
+}
+
+// TestResolveGoEnv_NetworkLog checks that both go env calls show in --network-log as a NET SUBPROCESS line saying
+// where they run, since either can download a toolchain. Not parallel: netlog is a process-wide sink.
+func TestResolveGoEnv_NetworkLog(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+	var buf bytes.Buffer
+	netlog.Enable(&buf)
+	t.Cleanup(netlog.Disable)
+
+	if _, err := resolveGoEnv(context.Background(), t.TempDir()); err != nil {
+		t.Fatalf("resolveGoEnv(project): %v", err)
+	}
+	if _, err := resolveGoEnv(context.Background(), ""); err != nil {
+		t.Fatalf("resolveGoEnv(\"\"): %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want two NET lines, got %d: %q", len(lines), buf.String())
+	}
+	for i, where := range []string{"in the project", "in unisupply's working directory"} {
+		if !strings.HasPrefix(lines[i], "NET SUBPROCESS go env -json GOVERSION") || !strings.Contains(lines[i], where) ||
+			!strings.Contains(lines[i], "GOTOOLCHAIN") {
+			t.Errorf("line %d = %q, want a NET SUBPROCESS go env line %s naming GOTOOLCHAIN", i, lines[i], where)
+		}
 	}
 }
 

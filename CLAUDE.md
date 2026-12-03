@@ -32,7 +32,7 @@ CLI (pflag)
       └── SBOM (CycloneDX, SPDX)
 ```
 
-## Grading (rules version 2)
+## Grading (rules version 3, Grading v2.1)
 
 The published result is one letter, A to F. The reference is `docs/grading.md`; the code is `pkg/grade`, and if they
 disagree the code wins.
@@ -44,6 +44,19 @@ letter    = band of the worst row                       // A 0-10, B 11-25, C 26
 
 - **Vulnerability score** comes from the severity and the govulncheck reachability tier (called, imported, graph-only).
   A called finding on the CISA KEV list is at least F. Graph-only findings are shown, not graded.
+- **Per upgrade**: on a row, the called high or critical advisories that have a fix are one problem; each without a fix is its
+  own. `further = problems - 1`, +5 each. Three called highs one upgrade fixes are 70 (D). The tree rule `called_findings`
+  (3+ called high or critical) and `imported_and_called_findings` (5+ called or imported) need them in 2 or more modules.
+- **Grace**: a finding that is not known-exploited (nor `KEVUnknown`: it has a CVE and the KEV catalog was not consulted), has a fix date and a fix under 14 days old (`ResponseWindowDays`) is not
+  counted (row, overdue check, every tree rule). Listed with `counted: false`, a note and one `grade.notes` entry. Unknown
+  fix date counts. One predicate, `graced`, serves the score, the tree rules, `Counted` and the response label.
+- **Overdue**: a row with a counted finding whose fix is 60 days old or more (`overdueFixDays`) gets +5 once, after the
+  imported cap (an overdue imported high is 54, a D, though its VEX stays `not_affected`), before the KEV floor and the
+  test-only halving.
+- **Next step** (`grade.next_step`, `grade.NextStep`): the upgrade that would improve the letter most (target = highest
+  fixed version among the row's counted and graced findings, `letter_after` from `gradeDecided`), computed once in
+  `grade.Grade`, never in `gradeOnce`. A row-decided step needs a lower score after for that row, not the result (or Pending), so tied rows keep it; a whole-tree rule names one only
+  if it improves the letter; none for upkeep-decided rows, rows without a fix, or Pending. Stdlib: `go get toolchain@goX`.
 - **Upkeep score**: archived or deprecated rows count, but only up to C. A quiet project scores 0.
 - **Whole-tree rules** only raise the letter (many called high or critical findings, a called KEV finding, a checksum
   mismatch from `go mod verify`).
@@ -59,15 +72,19 @@ letter    = band of the worst row                       // A 0-10, B 11-25, C 26
   `--grade-stdlib`; a failed scan is Pending only with it). `StdlibScanned` follows the scan outcome. The scan runs through
   the `scanVulns` seam in `pkg/runner` (tests stub it). `scan.govulncheck_version` is `golang.org/x/vuln`'s version from the
   build info, never unisupply's own.
-- **Toolchain check**: govulncheck runs in-process with the Go unisupply was built with. `scanner.CheckToolchain(scanGo)`
-  (exported; gorisk calls it at startup) returns "this unisupply was built with go1.26.9 and cannot scan code that needs
-  go1.27; rebuild unisupply with go1.27 or newer" when `scanGo` is a newer Go minor (language) version (patch and rc releases of the same minor pass; compared with `go/version`, so rc and beta forms
-  order correctly). `ScanVulnsWithOptions` runs it on the project's resolved Go before starting, and rewrites the loader's "file
-  requires newer Go version" error to the same sentence; it becomes the `vulnerability_scan` Pending reason. Tests inject
-  `builtWithGo`.
+- **Toolchain check**: govulncheck runs in a child process of the unisupply binary (in-process for a library host that
+  does not call `scanner.RunVulnChildIfRequested`), so with the Go unisupply was built with.
+  `scanner.CheckToolchain(scanGo)` (exported; gorisk calls it at startup) returns "this unisupply was built with
+  go1.N.x and cannot scan code that needs go1.M; rebuild unisupply with go1.M or newer" (the Go unisupply was built with
+  and the project's Go minor version) when `scanGo` is a newer Go minor (language) version (patch and rc releases of
+  the same minor pass; compared with `go/version`, so rc and beta forms order correctly). `ScanVulnsWithOptions` runs it on the project's resolved Go before starting, and rewrites the
+  loader's "file requires newer Go version" error to the same sentence; it becomes the `vulnerability_scan` Pending
+  reason. Tests inject `builtWithGo`.
 - **Fix age at release**: with `--module-version`, `scanner.ModuleVersionTime` (proxy `.info`, cached) gives the scanned version's
   release time (`grade.Input.SelfReleasedAt`); `response.fix_age_at_release_days` is set when the fix predates it by a day or
   more (the `selfReleaseTime` seam in `pkg/runner`).
+- **Letters move with the date**: day 14 (grace ends) and day 60 (overdue starts) after a fix change a letter with no advisory
+  change, so a service re-grades on a date, not only on advisory changes.
 - **Estimated**: a letter that an unpublished severity (scored as medium) could change is shown with `*` (`C*`): the grade is recomputed with every such severity as low and as critical.
 - The 0-100 numbers in the rows (and `grade.score`) are policy values that pick a band. They are shown beside the
   letter for traceability; they are not a measurement and not a risk score.
@@ -83,11 +100,18 @@ letter    = band of the worst row                       // A 0-10, B 11-25, C 26
 
 `runner.Run` is `runner.Analyse` followed by `runner.Grade`. `Analyse` returns an `Analysis` (build list and requirement
 graph, go.mod/go.sum audit, govulncheck findings with tiers and call paths, `Identity` with a `Key()`); it is JSON and meant to
-be stored. `Grade(ctx, analysis, facts.Store, date, opts)` applies Grading v2 with the facts and the date of the day and never
+be stored. `Grade(ctx, analysis, facts.Store, date, opts)` applies the grading rules (version 3) with the facts and the date of the day and never
 changes the analysis. `pkg/facts` is the store interface (`Memory`, `None`; the CLI passes none); `pkg/vulndb` reads the Go
 vulnerability database's index (which modules' advisories changed since a time, and the fingerprint in `Identity`).
 govulncheck runs at package level first and at symbol level only when `grade.CalledPassCanChangeLetter` says it can change the
 letter (`--called-pass auto|always|never`, `scan.called_pass` in the JSON). The JSON has `scan_status` and `dependency_graph`.
+The advisory lookups (severity, EPSS, known-exploited status) are made by `Analyse` by default. A library host can move them to
+`Grade`: `Options.SkipAdvisoryLookups` makes an analysis without them (`advisory_lookups: "skipped"`, schema version 2, which
+`Grade` always looks up), `GradeAdvisoryLookups` looks up a version 1 analysis's failed lookups again, `MaxAdvisoryLookups` caps
+the lookup requests one grade sends (200), and `StoreOwnLookupsOnly` writes only what the grade learned itself to the facts
+store. A lookup takes the advisory ID alone (`VulnEnricher.LookupAdvisory`: aliases from OSV's record, its own `id-<ID>.json`
+cache files). A failed lookup that cannot change the letter is listed in the row's `severity_unknown`. See "Advisory lookups in
+a grade" in `docs/grading.md`; the code is `pkg/runner/regrade_advisories.go`.
 
 ## The 9 Scanners
 
@@ -115,12 +139,12 @@ This calls `POST /api/v1/lookup` with all discovered modules and enriches the re
 
 ## Tech stack
 
-- Go 1.26.10, no CGo
+- Go 1.26.11, no CGo
 - `github.com/spf13/pflag` — CLI flags
 - `github.com/unidoc/unipdf/v5` — PDF report generation (dogfooding)
 - `github.com/unidoc/unichart` — Charts in PDF reports
 - `golang.org/x/vuln` — Go vulnerability database
-- `gopkg.in/yaml.v3` — GitHub Actions workflow parsing
+- `go.yaml.in/yaml/v3` — GitHub Actions workflow parsing
 
 ## Key files
 
@@ -139,7 +163,7 @@ This calls `POST /api/v1/lookup` with all discovered modules and enriches the re
 | `pkg/scanner/ci.go` | CI/CD pipeline audit |
 | `pkg/scanner/trustindex.go` | unitrust API integration |
 | `pkg/scanner/integrity.go` | `go.mod` replace/exclude directive audit |
-| `pkg/grade/` | The grade: rows, letter, Pending (Grading v2) |
+| `pkg/grade/` | The grade: rows, letter, Pending, next step (rules version 3) |
 | `pkg/scorer/risk.go` | Scanner signals and the internal (unpublished) 0-100 score |
 | `pkg/policy/engine.go` | Organizational policy evaluation |
 | `pkg/report/text.go` | Terminal output |
@@ -226,7 +250,7 @@ CI/CD fail-fast. Without `--policy` or `--policy-preset` the exit code ignores t
 Single binary, no CGo, cross-compiles to all platforms.
 
 ```bash
-# Prerequisites: Go 1.26+
+# Prerequisites: Go 1.26+ (at least the patch release in go.mod's go line; GOTOOLCHAIN=auto downloads it)
 
 # Build for current platform
 just build                     # → bin/unisupply
@@ -282,7 +306,7 @@ just clean                     # remove artifacts
 
 ## Status
 
-**v0.9.0 — Feature complete.** All 9 scanners, 5 output formats, policy engine, trust index integration, SBOM generation. Production-ready.
+**v0.10.0 — Feature complete.** All 9 scanners, 5 output formats, policy engine, trust index integration, SBOM generation. Production-ready.
 
 ## Relationship to UniDoc ecosystem
 

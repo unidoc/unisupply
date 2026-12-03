@@ -21,9 +21,18 @@ import (
 	"github.com/unidoc/unisupply/pkg/vulndb"
 )
 
-// AnalysisSchemaVersion is the version of the Analysis JSON. It changes when a stored analysis can no longer be read by the
-// code that grades it; a reader that finds another value must analyse again.
+// AnalysisSchemaVersion is the version of the Analysis JSON an analysis made with the advisory lookups has. It changes when a
+// stored analysis can no longer be read by the code that grades it. Version 2 (AnalysisSchemaVersionSkippedLookups) is an
+// analysis made without them (Options.SkipAdvisoryLookups). Grade reads both; a reader that finds any other value must
+// analyse again.
 const AnalysisSchemaVersion = 1
+
+// AdvisoryLookupsSkipped is Analysis.AdvisoryLookups for an analysis made with Options.SkipAdvisoryLookups.
+const AdvisoryLookupsSkipped = "skipped"
+
+// AnalysisSchemaVersionSkippedLookups is the schema version of an analysis made without the advisory lookups. A reader that
+// grades only version 1 refuses it ("analyse again") instead of grading every missing severity as unscored.
+const AnalysisSchemaVersionSkippedLookups = 2
 
 // Analysis is what unisupply learns from a module's code and nothing that depends on the day: the build list with how each
 // module is reached, the requirement graph, the integrity audit of go.mod and go.sum, and govulncheck's findings with their
@@ -34,6 +43,11 @@ const AnalysisSchemaVersion = 1
 // An analysis whose VulnScan did not run, or that was Interrupted, is not final; Complete says so.
 type Analysis struct {
 	SchemaVersion int `json:"schema_version"`
+	// AdvisoryLookups is "skipped" when the analysis was made without the advisory lookups (Options.SkipAdvisoryLookups):
+	// its findings carry no severity, severity source, enrichment state, EPSS or known-exploited status, its SchemaVersion
+	// is 2, and Grade looks them up. Either mark says the analysis was made without the lookups, and a reader may check
+	// either. Empty means they were made, as in every analysis before the field existed.
+	AdvisoryLookups string `json:"advisory_lookups,omitempty"`
 	// Identity is everything the analysis depends on; Identity.Key() is its key in a store.
 	Identity Identity `json:"identity"`
 	// AnalysedAt is when the analysis was made.
@@ -51,7 +65,8 @@ type Analysis struct {
 
 	// Vulns are govulncheck's findings by module path, with the standard library's under "stdlib". Reachability is "called",
 	// "imported" or "required" (graph-only); CallPath and CallTrace are set for called findings. When Scan.CalledPass is
-	// "skipped", every reached finding is "imported" and none has a call path.
+	// "skipped", every reached finding is "imported" and none has a call path. An imported finding may carry ImportPath;
+	// an analysis stored before it existed has none, so the schema version did not change.
 	Vulns        map[string][]scanner.Vulnerability `json:"vulnerabilities,omitempty"`
 	VulnWarnings []string                           `json:"vulnerability_warnings,omitempty"`
 	// VulnScan says whether the vulnerability scan ran, and why not when it did not.
@@ -100,7 +115,8 @@ type Identity struct {
 }
 
 // Key is the identity as one string: the hex SHA-256 of every field that decides what the analysis contains. Two analyses with
-// the same key are interchangeable.
+// the same key are interchangeable once graded; AdvisoryLookups says whether the advisory facts are in the analysis or
+// looked up by Grade.
 func (i Identity) Key() string {
 	h := sha256.New()
 	for _, f := range []string{
@@ -181,6 +197,12 @@ func (a *Analysis) Status() scanner.ScanStatus {
 	return scanner.ScanStatusOf(in)
 }
 
+// lookupsSkipped is true for an analysis made without the advisory lookups. Either mark is enough, so an analysis that has
+// one and not the other is never graded on severities it was not given.
+func (a *Analysis) lookupsSkipped() bool {
+	return a.SchemaVersion == AnalysisSchemaVersionSkippedLookups || a.AdvisoryLookups == AdvisoryLookupsSkipped
+}
+
 // analysisState is what Run carries from the analysis to the grade in the same process, so it does not look up again what
 // it just learned: the outcome of the GitHub token probe, the scan's real error, and the scan date.
 type analysisState struct {
@@ -195,8 +217,9 @@ var fetchVulnIndex = func(ctx context.Context, timeout time.Duration) (*vulndb.I
 }
 
 // Analyse analyses the module at opts.Path: everything that does not depend on today's date. See Analysis. Of the options it
-// reads Path, DirectOnly, Timeout, GithubToken and NVDAPIKey (the severity lookups), RequireGithubToken, ScanWorkflows,
-// ScanCI and WorkflowPath, CalledPass, Now (the clock the analysis is made at), SelfVersion and Commit (the identity).
+// reads Path, DirectOnly, Timeout, GithubToken and NVDAPIKey (the severity lookups), SkipAdvisoryLookups, RequireGithubToken,
+// ScanWorkflows, ScanCI and WorkflowPath, CalledPass, Now (the clock the analysis is made at), SelfVersion and Commit (the
+// identity).
 //
 // Like Run, it fails (nil Analysis) only when nothing can be said: no go.mod, the dependency graph cannot be resolved, a
 // panic. A vulnerability scan that fails is recorded in Analysis.VulnScan, and the error is a *scanner.ScanError when the
@@ -290,6 +313,9 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 	if !opts.Now.IsZero() {
 		an.AnalysedAt = opts.Now
 	}
+	if opts.SkipAdvisoryLookups {
+		an.SchemaVersion, an.AdvisoryLookups = AnalysisSchemaVersionSkippedLookups, AdvisoryLookupsSkipped
+	}
 	st := &analysisState{token: tokenStatus, scanStart: scanStart}
 	var scanInfo scanner.ScanInfo
 
@@ -308,6 +334,7 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 		for _, w := range vulnWarnings {
 			rep.Warn("%s", w)
 		}
+		addImportPaths(rep, graph, vulns, scanInfo.Platform)
 		rep.Done("%d standard library advisories", len(vulns["stdlib"]))
 		an.Vulns, an.VulnWarnings = vulns, vulnWarnings
 		an.VulnScan = vulnOutcomeOf(vulnScanned, emptyVulnErr)
@@ -332,6 +359,7 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 		for _, w := range vulnWarnings {
 			rep.Warn("%s", w)
 		}
+		addImportPaths(rep, graph, vulns, scanInfo.Platform)
 		rep.Done("%d affected modules", len(vulns))
 		an.Vulns, an.VulnWarnings = vulns, vulnWarnings
 		an.VulnScan = vulnOutcomeOf(vulnScanned, vulnScanErr)
@@ -363,6 +391,15 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 			rep.Done("")
 		}
 		an.Interrupted = ctx.Err() != nil
+	}
+	if opts.SkipAdvisoryLookups {
+		// An analysis made by any scanner, including a stubbed one, must not carry advisory answers when the lookups were
+		// skipped.
+		for _, list := range an.Vulns {
+			for i := range list {
+				scanner.ClearAdvisoryAnswer(&list[i])
+			}
+		}
 	}
 	an.Scan = scanInfoPtr(&scanInfo)
 	an.ToolchainVersion = scanToolchainVersion(ctx, projectDir)

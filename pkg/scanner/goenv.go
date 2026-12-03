@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/unidoc/unisupply/pkg/netlog"
 )
 
 // goVersionEnvPrefix is the environment entry govulncheck reads to override the
@@ -19,16 +22,30 @@ type goEnv struct {
 	root     string // GOROOT
 	cgo      string // CGO_ENABLED, "0" or "1"
 	modCache string // GOMODCACHE; may be empty
+	goos     string // GOOS
+	goarch   string // GOARCH
 }
 
-// resolveGoEnv returns the Go version, GOROOT, CGO_ENABLED and GOMODCACHE that the go command resolves
+// resolveGoEnv returns the Go version, GOROOT, CGO_ENABLED, GOMODCACHE, GOOS and GOARCH that the go command resolves
 // when run in dir. An empty dir uses the process working directory, which is
 // where govulncheck resolves its own values, so comparing the two results
 // shows whether the project and the scanner use different toolchains.
-// CGO_ENABLED is read from go env, not the process environment, so the default
-// the go command applies (off without a C compiler) counts.
+// CGO_ENABLED, GOOS and GOARCH are read from go env, not the process environment, so the defaults the go command
+// applies (cgo off without a C compiler, the toolchain's own platform) and a `go env -w` setting count.
+//
+// It is logged as a NET SUBPROCESS line, like the other go commands: in a module whose go.mod names a toolchain that is
+// not installed, go env downloads it (GOTOOLCHAIN), and with --direct-only and no dependencies this is the first go
+// command run in the project. It is not run offline (the vulnerability scan is skipped there), so the note does not
+// describe offline settings.
 func resolveGoEnv(ctx context.Context, dir string) (goEnv, error) {
-	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOVERSION", "GOROOT", "CGO_ENABLED", "GOMODCACHE")
+	where := "in the project"
+	if dir == "" {
+		where = "in unisupply's working directory"
+	}
+	netlog.Subprocess("go env -json GOVERSION GOROOT CGO_ENABLED GOMODCACHE GOOS GOARCH",
+		"reads the Go toolchain and platform "+where+"; may download the Go toolchain a go.mod there names, see GOTOOLCHAIN")
+
+	cmd := exec.CommandContext(ctx, "go", "env", "-json", "GOVERSION", "GOROOT", "CGO_ENABLED", "GOMODCACHE", "GOOS", "GOARCH")
 	cmd.Dir = dir
 
 	out, err := cmd.Output()
@@ -41,6 +58,8 @@ func resolveGoEnv(ctx context.Context, dir string) (goEnv, error) {
 		GoRoot     string `json:"GOROOT"`
 		CgoEnabled string `json:"CGO_ENABLED"`
 		ModCache   string `json:"GOMODCACHE"`
+		GoOS       string `json:"GOOS"`
+		GoArch     string `json:"GOARCH"`
 	}
 	if err := json.Unmarshal(out, &env); err != nil {
 		return goEnv{}, fmt.Errorf("decoding go env output: %w", err)
@@ -48,29 +67,47 @@ func resolveGoEnv(ctx context.Context, dir string) (goEnv, error) {
 	if env.GoVersion == "" || env.GoRoot == "" {
 		return goEnv{}, fmt.Errorf("go env returned an empty GOVERSION (%q) or GOROOT (%q)", env.GoVersion, env.GoRoot)
 	}
-	return goEnv{version: env.GoVersion, root: env.GoRoot, cgo: env.CgoEnabled, modCache: env.ModCache}, nil
+	return goEnv{
+		version: env.GoVersion, root: env.GoRoot, cgo: env.CgoEnabled, modCache: env.ModCache,
+		goos: env.GoOS, goarch: env.GoArch,
+	}, nil
 }
 
-// govulncheckEnv returns the environment for the in-process govulncheck run:
+// govulncheckEnv returns the environment for the govulncheck run, in either mode
+// (in the child process it is the child's environment, plus the marker):
 // a copy of base with GOVERSION set to goVersion. govulncheck reads GOVERSION
 // from this environment before it would exec `go env` in the process working
 // directory, so setting it makes standard-library matching follow the project's
 // toolchain. base is returned unchanged (as a copy) when goVersion is empty or
-// when base already sets GOVERSION: an explicit setting by the user wins, and
-// govulncheck takes the last match, so appending would silently override it.
-func govulncheckEnv(base []string, goVersion string) []string {
-	env := make([]string, len(base), len(base)+1)
+// when base already sets GOVERSION to a value: an explicit setting by the user
+// wins, and govulncheck takes the last match, so appending would silently
+// override it. The go command ignores GOVERSION in its environment, so such a
+// value is usually a leftover; when it differs from goVersion it is returned as
+// the second result so the caller can say so. An empty GOVERSION= counts as
+// unset: govulncheck would run `go env` in the wrong directory for it, so those
+// entries are dropped and goVersion is appended.
+func govulncheckEnv(base []string, goVersion string) (env []string, inherited string) {
+	env = make([]string, len(base), len(base)+1)
 	copy(env, base)
 
 	if goVersion == "" {
-		return env
+		return env, ""
 	}
+	// govulncheck takes the last GOVERSION= entry.
+	last := ""
 	for _, e := range base {
-		if strings.HasPrefix(e, goVersionEnvPrefix) {
-			return env
+		if v, ok := strings.CutPrefix(e, goVersionEnvPrefix); ok {
+			last = v
 		}
 	}
-	return append(env, goVersionEnvPrefix+goVersion)
+	if last != "" {
+		if last != goVersion {
+			return env, last
+		}
+		return env, ""
+	}
+	env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, goVersionEnvPrefix) })
+	return append(env, goVersionEnvPrefix+goVersion), ""
 }
 
 // rebaseStdlibFile re-expresses a standard-library frame filename relative to

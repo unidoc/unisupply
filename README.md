@@ -29,11 +29,12 @@ release-time decisions about third-party Go code.
 ## Install
 
 ```bash
-# Latest release (Go 1.26+ required)
+# Latest release. Needs Go 1.26 or newer: the default GOTOOLCHAIN=auto downloads
+# the patch release named in go.mod; with GOTOOLCHAIN=local, your Go must be at least that release.
 go install github.com/unidoc/unisupply/cmd/unisupply@latest
 
 # Pinned version (recommended for reproducible environments)
-go install github.com/unidoc/unisupply/cmd/unisupply@v0.9.0
+go install github.com/unidoc/unisupply/cmd/unisupply@v0.10.0
 
 # Or download a prebuilt binary from the Releases page
 #   https://github.com/unidoc/unisupply/releases
@@ -62,34 +63,50 @@ unisupply ./ --policy-preset strict
 ```
 
 A text-format run reports the grade first, then the rows behind it. This is the
-real output (truncated: the dependency has two more findings, and your output
-lists every row that needs attention, `--verbose` all of them) for a small
-module that imports `gopkg.in/yaml.v2 v2.2.2` and calls `yaml.Unmarshal`:
+real output (your output lists every row that needs attention, `--verbose` all
+of them) for a small module that imports `gopkg.in/yaml.v2 v2.2.2` and calls
+`yaml.Unmarshal`:
 
 ```
 SUPPLY-CHAIN GRADE: D
-  Decided by: gopkg.in/yaml.v2 (score 70) — called high GO-2022-0956 (70)
+  Decided by: gopkg.in/yaml.v2 (score 75) — called high GO-2022-0956 (70); +5: fix for GO-2022-0956 available 1543 days
+  Next step: go get gopkg.in/yaml.v2@v2.2.8 (clears 3 advisories; the letter would be B)
 
 GRADE TABLE (worst first)
-  MODULE                         VERSION                             GRADE  SCORE  UPKEEP      REASON
-  gopkg.in/yaml.v2               v2.2.2                              D         70  unknown     called high GO-2022-0956 (70)
+  MODULE                         VERSION  GRADE  SCORE  UPKEEP      REASON
+  gopkg.in/yaml.v2               v2.2.2   D         75  archived    called high GO-2022-0956 (70); +5: fix for GO-2022-0956 available 1543 days
       GO-2022-0956  severity HIGH, tier called, counted
         Fixed in: v2.2.4
-        Response: Fix available for 1506 days; the graded version still requires the affected gopkg.in/yaml.v2 version.
+        Response: Fix available for 1543 days; the graded version still requires the affected gopkg.in/yaml.v2 version.
         History: Not enough response history.
         VEX: affected
         Condition: reached through gopkg.in/yaml.v2.Unmarshal
-  example.com/app (this module)                                      A          0  finished    nothing found
-  gopkg.in/check.v1              v0.0.0-20161208181325-20d25e280405  A          0  unknown     upkeep could not be read
+      GO-2020-0036  severity MEDIUM, tier called, counted
+        Fixed in: v2.2.8
+        Response: Fix available for 2045 days; the graded version still requires the affected gopkg.in/yaml.v2 version.
+        History: Not enough response history.
+        VEX: affected
+        Condition: reached through gopkg.in/yaml.v2.Unmarshal
+      GO-2021-0061  severity MEDIUM, tier called, counted
+        Fixed in: v2.2.3
+        Response: Fix available for 2045 days; the graded version still requires the affected gopkg.in/yaml.v2 version.
+        History: Not enough response history.
+        VEX: affected
+        Condition: reached through gopkg.in/yaml.v2.Unmarshal
+  example.com/app (this module)           A          0  not_assessed  not assessed
+  1 more row graded A with nothing found — use --verbose to list them
 
 GRADE NOTES
-  - The known-exploited status (CISA's catalog) could not be checked for 3 reached findings: one on that list would grade F.
+  - The standard library was scanned at go1.26.11, the Go toolchain this scan ran with; its findings are listed, not graded.
   - The module's own advisories were not looked up: no module version was given.
 ```
 
 The SCORE column holds the policy values the letter is picked from. They are
 shown so you can follow the arithmetic; they are not a measurement and not a
-risk score (see [docs/grading.md](docs/grading.md)).
+risk score (see [docs/grading.md](docs/grading.md)). The score is 75 because the
+worst finding scores 70 and its fix has been available for more than 60 days,
+which adds 5. The next step says the letter would be B, not A, because
+`gopkg.in/yaml.v2` is archived (the UPKEEP column).
 
 An offline run (`unisupply ./ --offline --module-version v1.0.0`, captured from
 the built CLI on a one-dependency module) cannot check for vulnerabilities, so
@@ -132,7 +149,9 @@ path that pulled the module in.
 **The grade.** `unisupply` publishes one letter, A to F, with the evidence behind it. The module itself and every
 dependency get one score (the higher of its vulnerability score and its upkeep score); the letter comes from the worst
 row, and the report names that row and says why. D and F mean a confirmed problem: a known vulnerability in code that is
-reached, or a checksum that does not match. Archived or deprecated projects count, but only up to C. Vulnerable code that
+reached, or a checksum that does not match; an imported high or critical vulnerability whose fix has been available for 60 days or more
+is a D too. A row counts per upgrade (the advisories one upgrade fixes are one problem), a fix less than 14 days old does not count
+yet, and the grade names the upgrade that would change the letter (`grade.next_step`). Archived or deprecated projects count, but only up to C. Vulnerable code that
 is never compiled is shown, not graded. When a check the grade needs did not run, the grade is **Pending** and has no
 letter. A means nothing crossed a scoring threshold in this assessment; it does not certify that the project is secure.
 The full rules are in [docs/grading.md](docs/grading.md).
@@ -186,6 +205,7 @@ are shown as data, and a called finding on the KEV list grades F — see
       "severity": "HIGH",
       "fixed_version": "v0.36.0",
       "reachability": "called",
+      "call_path_checked": true,
       "call_path": [
         "example.com/app/cmd/app.main",
         "golang.org/x/net/http2.Server.ServeConn"
@@ -223,6 +243,11 @@ are shown as data, and a called finding on the KEV list grades F — see
       "severity": "MEDIUM",
       "fixed_version": "v0.36.0",
       "reachability": "imported",
+      "call_path_checked": true,
+      "import_path": [
+        "example.com/app/cmd/app",
+        "golang.org/x/net/websocket"
+      ],
       "epss_score": 0.004,
       "epss_percentile": 0.31,
       "epss_date": "2026-07-10",
@@ -233,22 +258,32 @@ are shown as data, and a called finding on the KEV list grades F — see
 ```
 
 Absent `reachability` on a non-govulncheck finding is treated as `"called"`.
+`call_path_checked` is on every finding: `true` when govulncheck's called pass covered it, so an `"imported"` finding was
+checked and is not called; `false` when that pass was skipped (`scan.called_pass` is `"skipped"`, with `--called-pass
+never` or when `auto` finds it cannot change the letter; an `"imported"` finding may then be called) or the finding did
+not come from govulncheck. It does not change the grade.
 
 Vulnerabilities in the Go standard library of the project's toolchain are not
 attached to a dependency. They appear in a top-level `stdlib_vulnerabilities`
 array after `dependencies`, sorted by advisory ID and omitted when there are
 none. Each entry has the same fields as a dependency vulnerability above
-(including `reachability`, `call_path`, `call_trace` and `called_symbols`)
+(including `reachability`, `call_path_checked`, `call_path`, `call_trace`, `called_symbols` and `import_path`).
 They are graded as a row named `stdlib` and are not counted in `summary`.
 
 `call_path` is present only when `reachability` is `"called"`: one example of how the project reaches the vulnerable function, outermost frame first, condensed to the entry frame, the frame where each package hands over to the next, and the vulnerable function (at most 8 entries; `"..."` marks a cut). Consecutive entries are not necessarily direct callers. It is evidence that the code is on an execution path, not proof that the vulnerability is exploitable.
 
-`call_trace` has one object per `call_path` entry, in the same order, with the frame's module, version and source position (`file`, `line`, `column`); `project` is true for the project's own code, and the `"..."` slot is `{"elided": true}`. A frame's position is the call it makes; the last entry's is the vulnerable function's declaration. `file` is relative to that frame's module, and is omitted when govulncheck reports an absolute path or one outside the module; `line` and `column` are kept. `called_symbols` lists every vulnerable symbol found called for the advisory (sorted, at most 20), since `call_path` shows only one. Neither field affects scoring or policy.
+`call_trace` has one object per `call_path` entry, in the same order, with the frame's module, version and source position (`file`, `line`, `column`); `project` is true for the project's own code, and the `"..."` slot is `{"elided": true}`. A frame's position is the call it makes; the last entry's is the vulnerable function's declaration. `file` is relative to that frame's module, and is omitted when govulncheck reports an absolute path or one outside the module; `line` and `column` are kept. `called_symbols` lists the vulnerable symbols found called for the advisory (sorted, at most 20), since `call_path` shows only one; `called_symbols_total` is the count before the cut, and the list is partial when the total is larger (the text and PDF reports then say "20 of N"). Neither field affects scoring or policy.
+
+`import_path` is present only when `reachability` is `"imported"`: the shortest chain of imports from one of the project's own packages (first entry) to the vulnerable package (last entry), taken from the production package graph of `scan.platform` that the build-membership listing already reads, listed with the `CGO_ENABLED` setting the go command resolves (the one govulncheck scans with). If that listing failed or listed no package, or the setting could not be read, the union of both listings is used, and when a finding's chain comes from it a project note says so. It is absent with `--direct-only`, when that listing is unavailable, when the scan's platform is not one of the six listed targets (linux, darwin or windows on amd64 or arm64), and for called and required findings. Like `reachability` it is static analysis: imports behind custom build tags and plugins are not seen. The text and PDF reports print it as `Imported via:`, cut to the first entry, `...` and the last six when it has more than 8 entries; the JSON keeps the whole chain. It does not affect scoring or policy.
 
 Absent `epss_score` means EPSS has no score for that CVE (expected — EPSS does
 not score every CVE), the lookup failed, or the vuln has no CVE alias;
 absent `in_kev` means the KEV catalog was not consulted (`false` means
 "checked, not listed").
+
+`grade.rows[].severity_unknown` lists, sorted, the advisories of a row whose severity lookup failed. When one of them could
+change the letter the grade is Pending on `severity_lookup`; otherwise the letter stands and the list says which severities
+it was given without. It is absent when every lookup succeeded. See "Advisory lookups in a grade" in `docs/grading.md`.
 
 ## Policy engine
 
@@ -551,9 +586,10 @@ decompressed) reports `? bytes`; a failed request reports `→ error: …` with 
 URL stripped from the error text, so a failure cannot disclose a request path or
 query that the success line would not have printed.
 
-Traffic from child processes (`go mod graph`, `go list`, `go mod verify`)
-cannot be logged per-request, so it is reported as a `NET SUBPROCESS`
-lifecycle line naming what the `go` toolchain may contact. Requests are
+Traffic from child processes (`go mod graph`, the `go env` calls that read the
+scan's platform and Go toolchain, `go list`, `go mod verify`) cannot be logged per-request, so
+it is reported as a `NET SUBPROCESS` lifecycle line naming what the `go`
+toolchain may contact. Requests are
 written to stderr only — `--network-log --format json > out.json` still
 produces clean JSON. The flag downgrades an auto-detected TTY progress
 spinner to plain lines so the two do not overwrite each other; `--progress
@@ -611,8 +647,9 @@ With `--module-version`, a finding whose fix was released before that version sa
 (120 days to the scan date)"); the field is omitted when the release time is unknown or the fix came after the release.
 
 govulncheck runs inside unisupply, so it can only scan code that needs a Go minor version no newer than the one unisupply was
-built with. Otherwise the vulnerability scan is Pending with "this unisupply was built with go1.26.9 and cannot scan code
-that needs go1.27; rebuild unisupply with go1.27 or newer". Only a newer Go minor (language) version stops the scan; a newer patch release of the same minor version is scanned. Library callers (gorisk) can check at startup with
+built with. Otherwise the vulnerability scan is Pending with "this unisupply was built with go1.N.x and cannot scan code
+that needs go1.M; rebuild unisupply with go1.M or newer" (the Go unisupply was built with and the project's Go minor
+version). Only a newer Go minor (language) version stops the scan; a newer patch release of the same minor version is scanned. Library callers (gorisk) can check at startup with
 `scanner.CheckToolchain("go1.27.2")`, which returns that error or nil.
 
 An offline scan cannot look up vulnerabilities, because govulncheck needs the Go
@@ -622,9 +659,9 @@ documented local-mirror workflow is not yet available — track it before relyin
 
 ## Documentation
 
-- [docs/grading.md](docs/grading.md) — how the letter is decided (Grading v2)
+- [docs/grading.md](docs/grading.md) — how the letter is decided (rules version 3)
 - [docs/scanners.md](docs/scanners.md) — scanner reference
-- [SECURITY.md](SECURITY.md) — vulnerability reporting and supported versions
+- [Security policy](https://github.com/unidoc/.github/blob/master/SECURITY.md) — vulnerability reporting and supported versions
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and PR process
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — community standards and enforcement
 - [CHANGELOG.md](CHANGELOG.md) — release notes (Keep a Changelog 1.1)

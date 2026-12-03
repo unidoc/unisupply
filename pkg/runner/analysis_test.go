@@ -161,6 +161,62 @@ func TestGrade_DoesNotChangeTheAnalysisAndFollowsTheDate(t *testing.T) {
 	}
 }
 
+// call_path_checked follows the stored analysis's called pass: an analysis stored before findings carried the field (all
+// false) whose called pass ran is graded with every finding checked, in the grade and in the dependency and stdlib lists,
+// and the analysis itself is not changed.
+func TestGrade_CallPathCheckedFollowsTheCalledPass(t *testing.T) {
+	dir := depModule(t)
+	stubGitHub(t, http.StatusOK)
+	stubScan(t, someFindings(), nil, true, nil)
+	an, err := Analyse(context.Background(), Options{Path: dir, DirectOnly: true, Now: gradeDate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := func(r *Result) (yes, total int) {
+		count := func(c bool) {
+			total++
+			if c {
+				yes++
+			}
+		}
+		for _, d := range r.ProjectScore.Dependencies {
+			for _, v := range d.Vulns {
+				count(v.CallPathChecked)
+			}
+		}
+		for _, v := range r.StdlibVulns {
+			count(v.CallPathChecked)
+		}
+		for _, row := range r.Grade.Rows {
+			for _, f := range row.Findings {
+				count(f.CallPathChecked)
+			}
+		}
+		return yes, total
+	}
+	for _, c := range []struct {
+		calledPass, mode string
+		want             bool
+	}{
+		{scanner.CalledPassRan, string(scanner.CalledPassAlways), true},
+		{scanner.CalledPassSkipped, string(scanner.CalledPassNever), false},
+	} {
+		an.Scan.CalledPass, an.Scan.CalledPassMode = c.calledPass, c.mode
+		before, _ := json.Marshal(an)
+		res, err := Grade(context.Background(), an, nil, gradeDate, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		yes, total := checked(res)
+		if total < 5 || (yes == total) != c.want || (yes == 0) == c.want {
+			t.Errorf("called pass %s: %d of %d findings checked, want all %v", c.calledPass, yes, total, c.want)
+		}
+		if after, _ := json.Marshal(an); string(after) != string(before) {
+			t.Errorf("called pass %s: grading changed the analysis", c.calledPass)
+		}
+	}
+}
+
 func TestGrade_RefusesWhatItCannotRead(t *testing.T) {
 	if _, err := Grade(context.Background(), nil, nil, gradeDate, Options{}); err == nil {
 		t.Error("nil analysis")
@@ -399,5 +455,67 @@ func TestScanStatusOf_OfflineIsPendingNotFailed(t *testing.T) {
 	}
 	if st := scanStatusOf(pending, typed, false); st.Status != scanner.StatusFailed || st.Reason != scanner.ReasonNoPackages {
 		t.Errorf("offline, a typed failure still fails: %+v", st)
+	}
+}
+
+// An analysis made without the advisory lookups asks the scanner to skip them, says so, is schema version 2, and carries no
+// severity, enrichment state, EPSS or known-exploited status, whatever the scanner returned.
+func TestAnalyse_SkipAdvisoryLookups(t *testing.T) {
+	dir := depModule(t)
+	stubGitHub(t, http.StatusOK)
+	score := 0.5
+	var skipAsked []bool
+	prev := scanVulns
+	t.Cleanup(func() { scanVulns = prev })
+	scanVulns = func(_ context.Context, _ string, opts scanner.VulnScanOptions) (map[string][]scanner.Vulnerability, []string, bool, error) {
+		skipAsked = append(skipAsked, opts.SkipAdvisoryLookups)
+		return map[string][]scanner.Vulnerability{"github.com/example/dep": {{
+			ID: "GO-2025-0001", Aliases: []string{"CVE-2025-0001"}, Severity: "HIGH", SeveritySource: "osv", Reachability: "called",
+			EnrichmentAttempted: true, KEVChecked: true, InKEV: true, EPSSScore: &score,
+		}}}, nil, true, nil
+	}
+
+	an, err := Analyse(context.Background(), Options{Path: dir, DirectOnly: true, Now: gradeDate, SkipAdvisoryLookups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if an.SchemaVersion != 2 || an.AdvisoryLookups != AdvisoryLookupsSkipped {
+		t.Errorf("schema %d, advisory lookups %q", an.SchemaVersion, an.AdvisoryLookups)
+	}
+	v := an.Vulns["github.com/example/dep"][0]
+	if v.Severity != "" || v.SeveritySource != "" || v.EnrichmentAttempted || v.KEVChecked || v.InKEV || v.EPSSScore != nil {
+		t.Errorf("finding = %+v", v)
+	}
+	if len(v.Aliases) != 1 || v.Reachability != "called" {
+		t.Errorf("what the scan found about the code must stay: %+v", v)
+	}
+
+	// by default the lookups are made, and the analysis is what it was
+	def, err := Analyse(context.Background(), Options{Path: dir, DirectOnly: true, Now: gradeDate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(def)
+	if def.SchemaVersion != AnalysisSchemaVersion || strings.Contains(string(raw), "advisory_lookups") || def.Vulns["github.com/example/dep"][0].Severity != "HIGH" {
+		t.Errorf("default analysis: schema %d, %s", def.SchemaVersion, raw)
+	}
+	if len(skipAsked) != 2 || !skipAsked[0] || skipAsked[1] {
+		t.Errorf("the scanner was asked to skip the lookups: %v, want [true false]", skipAsked)
+	}
+}
+
+// Either mark of an analysis made without the advisory lookups is enough on its own.
+func TestAnalysis_EitherMarkSkipsTheLookups(t *testing.T) {
+	for _, c := range []struct {
+		an   Analysis
+		want bool
+	}{
+		{Analysis{SchemaVersion: AnalysisSchemaVersionSkippedLookups}, true},
+		{Analysis{SchemaVersion: 1, AdvisoryLookups: AdvisoryLookupsSkipped}, true},
+		{Analysis{SchemaVersion: 1}, false},
+	} {
+		if got := c.an.lookupsSkipped(); got != c.want {
+			t.Errorf("schema %d, lookups %q: skipped = %v, want %v", c.an.SchemaVersion, c.an.AdvisoryLookups, got, c.want)
+		}
 	}
 }

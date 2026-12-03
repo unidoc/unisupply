@@ -98,6 +98,14 @@ type Graph struct {
 	// degradation. Reports must show notes apart from warnings so a note is not
 	// read as a scan limitation.
 	Notes []string `json:"notes,omitempty"`
+
+	// Packages is the production import graph of the scan target (see PackageGraph), kept so that a finding can name
+	// the chain of imports that leads to a vulnerable package. It is listed with the CGO_ENABLED setting the go command
+	// resolves, the one govulncheck scans with, or is the union of both listings when that cannot be used. It is not
+	// serialized. It is nil with --direct-only,
+	// when classification is unavailable (go list failed on every platform), and when the scan target is not one of
+	// the listed targets (for example GOOS=freebsd or linux/386): no extra go list run is made for it.
+	Packages *PackageGraph `json:"-"`
 }
 
 // Where Graph.Source's edges came from.
@@ -216,13 +224,11 @@ func Resolve(ctx context.Context, gomodPath string, directOnly bool) (*Graph, []
 	// vendor-only mode, network issue), IsTestOnly and InBuild stay nil on all
 	// deps and a warning is appended so the caller knows the classification
 	// cannot be applied. Tolerated package errors are only a note.
-	listWarn, listNote := classifyTestOnlyDeps(ctx, filepath.Dir(gomodPath), graph)
+	listWarn, listNotes := classifyTestOnlyDeps(ctx, filepath.Dir(gomodPath), graph)
 	if listWarn != "" {
 		warnings = append(warnings, listWarn)
 	}
-	if listNote != "" {
-		graph.Notes = append(graph.Notes, listNote)
-	}
+	graph.Notes = append(graph.Notes, listNotes...)
 
 	return graph, warnings, nil
 }
@@ -384,6 +390,11 @@ type listRun struct {
 	goarch string
 	cgo    bool // CGO_ENABLED=1; false lists with CGO_ENABLED=0
 	test   bool // include the main module's tests (-test)
+
+	// graph asks for the package import graph too (see PackageGraph). It is set only on the production runs of the
+	// scan target, both CGO settings, so the other runs keep the smaller output. Which of the two graphs is kept is
+	// decided afterwards, from the CGO_ENABLED setting the go command resolves.
+	graph bool
 }
 
 // listResult is the outcome of one listRun.
@@ -403,6 +414,11 @@ type listResult struct {
 	// module is still known, such as an unmatched //go:embed pattern.
 	tolerated []string
 
+	// roots and edges are the package import graph of the run: the main module's own packages (DepOnly false) and the
+	// imports of every listed package. They are filled only when the run asked for them (listRun.graph).
+	roots []string
+	edges map[string][]string
+
 	// err is a toolchain-level failure (the command did not run or exited
 	// non-zero); mods is empty in that case.
 	err error
@@ -420,6 +436,9 @@ type platformList struct {
 	prod, test   map[string]struct{}
 	unresolved   []string
 	err          error
+
+	// pkgRuns holds the package graph of each production run that asked for one, by its CGO setting (see addGraph).
+	pkgRuns map[bool]*runGraph
 
 	// needsModUpdate is true when any run of this target reported that go.mod
 	// or go.sum needs updating.
@@ -516,7 +535,12 @@ func (p *platformList) failure() string {
 // platform fails is classification unavailable: all fields stay nil and the
 // warning says so, because under-discounting is safer than a silent wrong
 // discount on an unverified classification.
-func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warning, note string) {
+//
+// The target whose production listing also gives graph.Packages (the chain graph behind import_path) is the platform
+// the go command resolves in dir, read with go env before the listings together with the cgo setting that picks the
+// listing (see PackageGraph). When go env fails, the platform is GOOS/GOARCH or unisupply's own (scanTarget) and the
+// two cgo listings are merged. A merged chain graph carries a note saying why (PackageGraph.MergedNote).
+func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warning string, notes []string) {
 	// Offline runs the toolchain with GOPROXY=off, so `go list` fails whenever
 	// the module cache is cold. That is the mode working as designed, not a
 	// broken environment, so say so rather than report it as a fault.
@@ -530,7 +554,11 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 		return fmt.Sprintf("go list failed on every platform; test-only classification unavailable (IsTestOnly and InBuild will be nil for all deps): %s", strings.Join(failures, "; "))
 	}
 
-	platforms, tolerated := listPlatforms(ctx, dir)
+	target, envErr := goEnvTarget(ctx, dir)
+	if envErr != nil {
+		target = goTarget{platform: scanTarget()}
+	}
+	platforms, tolerated := listPlatforms(ctx, dir, target.platform)
 
 	var failed []string // "GOOS=x GOARCH=y (reason)"
 	var okTargets []string
@@ -544,7 +572,17 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 		needsModUpdate = needsModUpdate || p.needsModUpdate
 	}
 	if len(okTargets) == 0 {
-		return unavailable(failed, needsModUpdate), ""
+		return unavailable(failed, needsModUpdate), nil
+	}
+	for _, p := range platforms {
+		if p.name() == target.platform {
+			// govulncheck scans with the cgo setting the go command resolves in the project, so the graph is that
+			// listing's; otherwise the merged graph is used (see packageGraph) and its MergedNote says why.
+			graph.Packages = p.packageGraph(target.cgo)
+			if graph.Packages != nil {
+				graph.Packages.MergedNote = mergedGraphNote(graph.Packages, target.cgo, envErr)
+			}
+		}
 	}
 	partial := len(failed) > 0
 
@@ -561,7 +599,7 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 		}
 	}
 	if !listed {
-		return "go list returned no module paths; test-only classification unavailable", ""
+		return "go list returned no module paths; test-only classification unavailable", notes
 	}
 
 	// membership returns the GOOS values on which modPath is in a production
@@ -641,9 +679,9 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 			strings.Join(failed, "; "), strings.Join(okTargets, ","))
 	}
 	if len(tolerated) > 0 {
-		note = "go list reported package errors that do not affect module classification: " + strings.Join(tolerated, "; ")
+		notes = append(notes, "go list reported package errors that do not affect module classification: "+strings.Join(tolerated, "; "))
 	}
-	return warning, note
+	return warning, notes
 }
 
 // goModListed returns the set of module paths the main go.mod requires (direct
@@ -706,22 +744,30 @@ func reachableFrom(graph *Graph, seeds []string) map[string]bool {
 	return seen
 }
 
-// listPlatforms runs the production and test lists for every GOOS/GOARCH pair
-// of listGOOS and listGOARCH with CGO_ENABLED=0 and CGO_ENABLED=1 (24 `go list`
-// runs, at most maxParallelLists at once) and merges them per target, ordered
-// by GOOS then GOARCH. It also returns the deduplicated, sorted per-package
-// errors the runs tolerated.
-func listPlatforms(ctx context.Context, dir string) (platforms []*platformList, tolerated []string) {
+// listRuns returns the runs of listPlatforms. The production runs of scanTarget ("goos/goarch"), if it is one of the
+// listed targets, also list the package import graph.
+func listRuns(scanTarget string) []listRun {
 	runs := make([]listRun, 0, len(listGOOS)*len(listGOARCH)*4)
 	for _, goos := range listGOOS {
 		for _, goarch := range listGOARCH {
 			for _, cgo := range []bool{false, true} {
 				for _, test := range []bool{false, true} {
-					runs = append(runs, listRun{goos: goos, goarch: goarch, cgo: cgo, test: test})
+					graph := !test && goos+"/"+goarch == scanTarget
+					runs = append(runs, listRun{goos: goos, goarch: goarch, cgo: cgo, test: test, graph: graph})
 				}
 			}
 		}
 	}
+	return runs
+}
+
+// listPlatforms runs the production and test lists for every GOOS/GOARCH pair
+// of listGOOS and listGOARCH with CGO_ENABLED=0 and CGO_ENABLED=1 (24 `go list`
+// runs, at most maxParallelLists at once) and merges them per target, ordered
+// by GOOS then GOARCH. It also returns the deduplicated, sorted per-package
+// errors the runs tolerated. The production runs of target ("goos/goarch") also list the package graph.
+func listPlatforms(ctx context.Context, dir, target string) (platforms []*platformList, tolerated []string) {
+	runs := listRuns(target)
 
 	results := make([]listResult, len(runs))
 	sem := make(chan struct{}, maxParallelLists)
@@ -757,6 +803,9 @@ func listPlatforms(ctx context.Context, dir string) (platforms []*platformList, 
 			dst = p.test
 		}
 		maps.Copy(dst, res.mods)
+		if run.graph {
+			p.addGraph(run.cgo, res)
+		}
 		if res.err != nil && p.err == nil {
 			p.err = res.err
 		}
@@ -783,6 +832,10 @@ type listedPackage struct {
 	Standard   bool
 	Module     *struct{ Path string }
 	Error      *struct{ Err string }
+
+	// Imports and DepOnly are listed only for the runs that feed the package graph (see listGraphFields).
+	Imports []string
+	DepOnly bool // false for the packages that ./... matched: the main module's own
 }
 
 // listFields selects the `go list -json` fields to emit; the full output is
@@ -792,6 +845,9 @@ type listedPackage struct {
 // embed field is asked for. Without it the error is silently dropped and the
 // warning could not name the package.
 const listFields = "ImportPath,Standard,Module,Error,EmbedFiles"
+
+// listGraphFields is added to listFields on the runs that feed the package graph (listRun.graph).
+const listGraphFields = ",Imports,DepOnly"
 
 // listArgs builds the `go list` arguments for run.
 //
@@ -809,7 +865,11 @@ func listArgs(run listRun, readOnly bool) []string {
 	if readOnly {
 		args = append(args, "-mod=readonly")
 	}
-	return append(args, "-json="+listFields, "./...")
+	fields := listFields
+	if run.graph {
+		fields += listGraphFields
+	}
+	return append(args, "-json="+fields, "./...")
 }
 
 // modUpdateMarkers are fragments of the go toolchain's messages that say go.mod
@@ -898,6 +958,17 @@ func listPackages(ctx context.Context, dir string, run listRun) listResult {
 		}
 		if pkg.Module != nil && pkg.Module.Path != "" {
 			res.mods[pkg.Module.Path] = struct{}{}
+		}
+		if run.graph {
+			if !pkg.DepOnly {
+				res.roots = append(res.roots, pkg.ImportPath)
+			}
+			if len(pkg.Imports) > 0 {
+				if res.edges == nil {
+					res.edges = make(map[string][]string)
+				}
+				res.edges[pkg.ImportPath] = pkg.Imports
+			}
 		}
 		if pkg.Error == nil {
 			continue

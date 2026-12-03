@@ -3,6 +3,248 @@
 All notable changes to `unisupply` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+<!-- Add new entries here as they land on `development`. -->
+
+## [0.10.0] - 2026-12-03
+
+### New Features
+
+#### Each finding says whether its call path was checked
+
+- **`call_path_checked`** (bool, on every finding) says whether govulncheck's called pass covered it: `true` means the tier
+  is govulncheck's verdict on the call path (an `imported` finding was checked and is not called), `false` means the called
+  pass was skipped (`--called-pass auto` or `never`; an `imported` finding may be called) or the finding did not come from
+  govulncheck. It is in `dependencies[].vulnerabilities[]`, `stdlib_vulnerabilities[]`, `grade.rows[].findings[]` and the
+  stored analysis (`--analysis-out`), so a reader that stores findings without the scan header does not have to carry
+  `scan.called_pass` beside each one. It is context only and does not change the grade. In Go:
+  `scanner.Vulnerability.CallPathChecked`, `grade.Finding.CallPathChecked` and `grade.FindingResult.CallPathChecked`.
+- **A stored analysis made by v0.9.0** has no `call_path_checked` on its findings; `runner.Grade` marks every finding checked
+  when its `scan.called_pass` is `ran` (#169).
+
+#### The grade names the upgrade that would change the letter
+
+- **`grade.next_step`** names the one upgrade that would improve the letter most: the module, the version to move to, the
+  command (`go get golang.org/x/image@v0.43.0`; `go get toolchain@go1.24.4` for the standard library), the advisories it
+  clears (graph-only ones and ones whose fix is under 14 days old included, when the same upgrade fixes them), and the
+  letter after it. The letter after comes from grading again without those advisories, so it can stay D when another row
+  decides. When a row decides, it is that row's upgrade, named only when it changes something (that row's own score after is
+  lower, also when another row ties with it, or the grade after would be Pending); when a whole-tree rule decides, each
+  candidate row is graded again and the best result is named, and only if it improves the letter (none for a checksum
+  mismatch). A fix still in the grace period sets the target version. There is none for a Pending grade, an upkeep-decided
+  row, or a row whose counted findings have no fix. `score_after` is left out when the grade after would be Pending. It is
+  given for any letter with a deciding row. The text and PDF reports show it next to "Decided by". In Go: `grade.NextStep`
+  and `grade.Result.NextStep` (#181).
+
+#### A cut `called_symbols` list says so
+
+- **`called_symbols_total`** (int, on a called finding next to `called_symbols`) is the number of distinct called symbols
+  before the list was cut to its first 20. The list is partial when the total is larger. The text and PDF reports then
+  print "Vulnerable symbols called (20 of N):". A stored analysis made before this field has no total and reads as
+  complete. In Go: `scanner.Vulnerability.CalledSymbolsTotal` (#144).
+
+#### An imported finding names the import chain
+
+- **`import_path`** (list of package import paths, on an `imported` finding) is the shortest chain of imports from one of the
+  project's own packages (the first entry) to the vulnerable package (the last), for example `example.com/app/cmd/app`,
+  `github.com/some/dep`, `golang.org/x/net/html`. It is in `dependencies[].vulnerabilities[]`, `stdlib_vulnerabilities[]` and
+  the stored analysis (`--analysis-out`). It comes from the production package graph (no test files) of `scan.platform`, taken
+  from the `go list -deps` runs that already classify build membership. The listing is the one for the `CGO_ENABLED` setting
+  the go command resolves in the project (`go env CGO_ENABLED`), which is what govulncheck scans with, so the chain does not
+  run through a `//go:build cgo` file the scan did not compile. If that listing failed or listed no package, or the setting
+  cannot be read, the union of the `CGO_ENABLED=0` and `=1` listings is used, and when a finding's chain comes from it a
+  project note (`notes` in the JSON) says so and why.
+  Equally short chains are ordered by package path, so the same tree gives the same chain, and when an advisory names several
+  packages the chain leads to the nearest. It is absent with `--direct-only`, when the package listing is unavailable (for
+  example `--offline` with a cold module cache), when the scan's platform is not one of the six listed targets (darwin, linux
+  or windows on amd64 or arm64; for example `GOOS=freebsd`), and on a `called` or `required` finding. Like `reachability` it is
+  static analysis: imports behind custom build tags and plugins are not seen. It does not change the grade, scoring or policy.
+- **The text and PDF reports** print `Imported via:` where a called finding prints `Reached via:`. A chain of more than 8
+  entries is cut to its first entry, `...` and its last six; the JSON keeps the whole chain. The PDF joins the entries with
+  ` > `.
+- **A stored analysis made by v0.9.0** has no `import_path` and grades the same. In Go: `scanner.Vulnerability.ImportPath`
+  (#155).
+
+#### The advisory lookups can be made at grade time
+
+- **`runner.Options.SkipAdvisoryLookups`** makes `Analyse` leave out the advisory lookups: it sends no request to OSV, NVD,
+  GitHub's advisory API, CISA or FIRST, and no finding carries a severity, a severity source, an enrichment state, EPSS or
+  known-exploited fields. The analysis says so with `advisory_lookups: "skipped"` (`runner.AdvisoryLookupsSkipped`) and
+  **`schema_version` 2** (`runner.AnalysisSchemaVersionSkippedLookups`). `runner.Grade` reads versions 1 and 2 and always looks
+  a version 2 analysis's advisories up; v0.9.0 refuses it ("analyse again"). `Run` grades the analysis it makes, so with the
+  option its lookups are made at grade time. In `--called-pass auto` the called pass runs more often for such an analysis, since
+  its test sees no severity. It is for a caller that grades an analysis it did not make, or made earlier.
+- **`runner.Options.GradeAdvisoryLookups`** makes `Grade` look up again the severities and known-exploited statuses a version 1
+  analysis failed to get. **`runner.Options.MaxAdvisoryLookups`** caps the advisories of dependency and standard library
+  findings one grade sends a lookup request for (zero or less means 200); a fresh fact or a cached answer takes no slot, and
+  each grade starts its pass over the advisories at a random place, so a large analysis converges over grades and advisories
+  that keep failing cannot starve the rest. These lookups have 5 minutes, or half the caller's remaining time. Each answer is
+  written to the facts store stamped with when it was looked up, and never replaces a newer fact.
+- **`runner.Options.StoreOwnLookupsOnly`** makes `Grade` write to the facts store only what it learned from a source itself: its
+  advisory answers, the fix dates that are the module proxy's and the module statuses. The grade of a version 2 analysis writes
+  by the same rules whatever the option says.
+- **`scanner.VulnEnricher.LookupAdvisory`** looks an advisory up by its ID alone, following the aliases of OSV's own record of
+  the ID; a 404 on that record, a record of another ID, or no answer from OSV is a failed lookup. Its answers
+  (`scanner.AdvisoryAnswer`) are kept in their own cache files; a lookup answered with the record of another ID is cached for a day.
+  **`VulnEnricher.CachedAdvisory`** gives the same answer from the cache alone, **`scanner.ValidVulnID`** says whether an ID
+  may be looked up, and **`scanner.ClearAdvisoryAnswer`** removes a finding's advisory answers.
+  `VulnScanOptions.SkipAdvisoryLookups` is the scanner's side of the option.
+- **`grade.rows[].severity_unknown`** lists, sorted, the advisories of a row whose severity lookup failed. When one of them could
+  change the letter the grade is Pending on `severity_lookup`, as before; otherwise the letter stands and the list says which
+  severities it was given without. It is set with or without the new options and changes no letter or score. In Go:
+  `grade.RowResult.SeverityUnknown`. See "Advisory lookups in a grade" in `docs/grading.md`.
+
+### Improvements
+
+#### Grading v2.1 (rules version 3)
+
+- **A row counts per upgrade.** Among a row's called high or critical advisories, all that have a fix are one problem and each
+  one without a fix is its own; each further problem adds 5. Three called highs in one module that one upgrade fixes
+  are 70 (D), where they were 80 (F). The two whole-tree count rules (three called high or critical findings: F; five called or imported ones: at least D)
+  now need the findings in two or more modules (#181).
+- **A fix under 14 days old does not count yet.** The finding is listed with `counted: false` (a graph-only finding was the only
+  one before), `response.status` `within_window` and a note with the day it starts to count, and `grade.notes` says how many
+  there are. It is left out of the row score, the overdue check and every whole-tree rule, a called critical included. A
+  known-exploited finding gets no grace, nor one with a CVE whose KEV status could not be checked (the catalog could not
+  be loaded), and one with an unknown fix date counts (#181).
+- **A fix that has been available for 60 days or more weighs 5.** A row with a counted finding whose fix is that old adds 5, once,
+  after the imported cap. An imported high with an overdue fix is therefore 54, a D, where it was 49, a C: a D can now rest
+  on a finding whose VEX status is `not_affected` (`vulnerable_code_not_in_execute_path`). The reason names the fix
+  (`; +5: fix for GO-2026-5032 available 174 days`) (#181).
+- **`rule_version` is 3.** Bands and per-finding scores are unchanged. The note "N reached findings are fixed only in versions that
+  need a newer Go" now counts only counted findings. Letters now change on day 14 and day 60 after a fix with no advisory
+  change: a service that grades a stored analysis again must do it on a date, not only when an advisory changes (#181).
+
+#### The standard library section and an inherited GOVERSION
+
+- **A `GOVERSION` inherited from the environment that differs from the project's Go now gives a scan warning** naming both
+  versions. The value is kept, as before (the go command ignores `GOVERSION` in its environment, so it is usually a
+  leftover in the shell), and the standard library is matched against it. govulncheck receiving the project's Go as its
+  `GOVERSION` is now pinned by a test (#144).
+- **The standard library section of the text and PDF reports names the Go release the advisories were matched against**
+  and says whether they are graded (`--grade-stdlib`, as the row `stdlib`) or only listed. A text entry shows its severity
+  and reachability like a dependency line, `GO-2026-4002 (MEDIUM) [imported] ...`, plus `[KEV]` when the advisory is on the
+  CISA KEV list. The release is the scan's `go_version`; `report.TextOptions` and `report.PDFOptions` gain
+  `StdlibGoVersion` (#144).
+
+#### Dependencies
+
+- **The workflow parser uses `go.yaml.in/yaml/v3` `v3.0.5` instead of `gopkg.in/yaml.v3` `v3.0.1`**, whose repository is
+  archived. `go.yaml.in/yaml/v3` is its maintained continuation with the same API, and it was already in the binary
+  through UniPDF. `gopkg.in/yaml.v3` is no longer compiled in: it stays in the module graph through logrus and unichart,
+  so unisupply's own grade moves from B (archived dependency, 20) to A (archived, not compiled in, 10). Its NOTICE text is
+  removed from `NOTICE` (#192).
+- Upgraded `github.com/spf13/pflag` `v1.0.10` → `v1.1.0`, `golang.org/x/sys` `v0.49.0` → `v0.50.0`, `golang.org/x/mod`
+  `v0.42.0` → `v0.43.0` and `golang.org/x/term` `v0.47.0` → `v0.48.0` (direct). None of these upgrades clears an
+  advisory: the weekly scan of v0.9.0 reports only GO-2026-5932, in `golang.org/x/crypto` (#183, #185).
+
+#### Documentation
+
+- **The repository's `SECURITY.md` is removed.** Vulnerability reporting and supported versions are now covered by the
+  UniDoc organization's [security policy](https://github.com/unidoc/.github/blob/master/SECURITY.md), which the README
+  links to. The test that checked the README against `SECURITY.md` is removed with it (#170).
+
+#### Behaviour changes for existing callers
+
+- **`grade.rows[].severity_unknown`** appears in the JSON report and the grade on a row whose severity lookup failed but
+  could not change the letter (see "The advisory lookups can be made at grade time").
+- **`VulnEnricher.Enrich`** (and so every scan) no longer caches a failed lookup when its context has ended (cancelled or past
+  its deadline): the next scan asks again instead of reading the failure for an hour. A failure from running out of the NVD
+  budget (`DefaultEnrichBudget`) is still cached as before. The enricher's cache entries, the alias entries included, are
+  written atomically (a temporary file renamed into place); the cache format is unchanged.
+- **`Grade` drops `fix_requires_go` on a standard library finding** that an analysis or a stored fix carries: a standard
+  library fix needs no Go release of its own. unisupply does not set it there itself.
+- **`Grade`'s error for an unknown analysis schema** now names both versions it reads ("this unisupply reads 1 and 2:
+  analyse again").
+
+### Bug Fixes
+
+- **`scan.platform` is now the platform the go command resolves in the project.** It came from `GOOS` and `GOARCH` in the
+  environment, or the platform unisupply was built for, while govulncheck loads the packages through the go command, which
+  also applies a `go env -w GOOS=...` setting and, when nothing is set, the toolchain's own platform (a darwin/amd64
+  unisupply under Rosetta with an arm64 Go). `scan.platform` could then name a platform the scan did not use. It is now read
+  with `go env` in the project, and the import chain (`import_path`) comes from that platform's listing; the old rule
+  applies only when `go env` fails. Nothing changes when `GOOS` and `GOARCH` are set in the environment, or when neither is
+  set anywhere and the Go toolchain is built for the same platform as unisupply. The resolver's `go env` call now runs
+  before the listings, and it, the vulnerability scan's `go env` calls and the `go env GOVERSION` that reads the Go release
+  the standard library is graded at show in `--network-log` as `NET SUBPROCESS` lines, since any of them can download the
+  toolchain a go.mod names. The last one also ran without the `--offline` settings, so offline it could download that
+  toolchain through the proxy; it now runs with them like the other go commands (#155).
+- **An empty `GOVERSION=` in the environment no longer sends the standard library scan to the wrong Go.** govulncheck takes
+  the last `GOVERSION` entry and, when it is empty, runs `go env` in the directory unisupply was started from; unisupply
+  counted the empty entry as set and did not add the project's Go, so the standard-library findings could belong to a
+  different Go than the project's. An empty `GOVERSION=` now counts as unset (#144).
+- **A cancelled vulnerability scan no longer takes the host process down.** When the context ended while govulncheck built
+  its call graph, golang.org/x/vuln dereferenced nil in a goroutine of its own, which nothing in the scanning process can
+  recover, and the process died. govulncheck now runs in a child process of the same executable, so the scan returns a
+  typed `*scanner.ScanError` (a crash of the child is `internal_panic`) and the host survives. The CLI does this by
+  itself; a program that scans through the library must call `scanner.RunVulnChildIfRequested()` first thing in `main`.
+  Without that call govulncheck stays in-process, crash included. On Linux and macOS a cancelled scan also stops the
+  `go list` that govulncheck was running, which used to load packages to the end. The child does not see what the host
+  set up in code, such as a replaced `http.DefaultTransport`; proxy settings in the environment apply. `--network-log`
+  still shows govulncheck's requests (#174).
+- **A govulncheck child killed with SIGKILL is now a retryable failure.** The out-of-memory killer, macOS memory
+  pressure and `kill -9` all end the child with SIGKILL, and the scan reported it as the permanent `internal_panic`,
+  which a caller that retries only transient failures never retries. The scan now fails with reason `scan_killed`
+  (`scanner.ReasonScanKilled`), kind `transient`, and the warning says the child "was killed" rather than "crashed", so
+  a caller can retry it with more memory or fewer scans at once. unisupply cannot tell an out-of-memory kill from any
+  other SIGKILL. A child whose Go runtime could not get memory (an address-space limit, `vm.overcommit_memory=2`: a
+  `fatal error:` that says so, such as "runtime: out of memory" or "pageAlloc: out of memory", status 2) fails with
+  reason `out_of_memory` (`scanner.ReasonOutOfMemory`), also transient. A child that panicked keeps `internal_panic`,
+  even if it was then killed or ran out of memory, and so does one that died of another signal (#182).
+- **`--private-modules` no longer routes private modules around a company module proxy.** With `GONOPROXY=none`, the
+  setup `go help private` documents for a proxy that also serves the private modules, the CLI appended the list and made
+  it `none,acme.example`, so the go command fetched those modules from their VCS directly. On a runner that reaches
+  private code only through the proxy the download failed and the scan exited 4. `GONOPROXY=none` is now left as it is; a
+  `GONOPROXY` that holds a list still gets the patterns added. `GONOSUMDB` is unchanged: when set, `none` included, it
+  gets the patterns, so the checksum database is not asked about the private paths (#169).
+- **A GitHub secondary rate limit sent as a 403 with `Retry-After` is now reported as rate-limited.** A maintainer lookup
+  that GitHub refused this way (a 403 with a `Retry-After` above zero, `X-RateLimit-Remaining` above 0) used to read as a
+  plain API error; its `unavailable_reason` is now `rate_limited` where it was `github_api_error`. The rate-limit warning
+  names the wait from `Retry-After`, as GitHub advises, and from `X-RateLimit-Reset` only when no requests remain or the
+  response does not say how many remain (GitHub sends that header on every response, so it used to name the hourly reset
+  for a one-minute limit); with requests remaining and no usable `Retry-After` it names no wait. When requests remain, a
+  scan without a token is told to wait and re-run instead of to set `GITHUB_TOKEN`, since a token does not lift a
+  secondary limit; that warning and the `GITHUB_TOKEN` one are each shown once, so a scan that meets both sees both
+  (#145).
+- **A GitHub secondary rate limit named only in the response body is now reported as rate-limited.** GitHub can send a
+  secondary limit as a 403 with requests remaining and no `Retry-After`; the maintainer lookup read it as a plain API
+  error. A 403 that the headers do not classify now counts as a rate limit when its body names a secondary limit (the
+  message says "secondary rate limit", or `documentation_url` ends in `secondary-rate-limits`), so its `unavailable_reason`
+  is `rate_limited` where it was `github_api_error`, and the warning says to wait and re-run. No wait is named: GitHub's
+  guidance for this case is only "at least one minute". A 403 for missing permissions stays `github_api_error`, and a 403
+  the headers already classify is unchanged (#184).
+- **A scan that used a GitHub token and was rate-limited no longer says it was unauthenticated.** The warning now reads
+  "GitHub API rate-limited — maintainer data unavailable for N module(s)" when GitHub rate-limited at least one module,
+  instead of telling a user who set a token to set one. A scan without a token, or with one GitHub rejected (401), keeps
+  the "GitHub API unauthenticated" wording. `scorer.ScoreInput` gains `GitHubAuthenticated` (the zero value keeps the old
+  wording) (#145).
+- **The weekly security workflow now reports this repository's CI/CD and build-file findings.** Only its policy gate ran
+  with `--scan-ci`, and that output went to the run log alone, so `ci_findings` and `build_file_findings` were `null` in
+  the `scan-results` artifact and the "CI/CD and build-file findings" section of the job summary and the weekly issue never
+  showed. The JSON and text self-scans now pass `--scan-ci`. The grade, the exit code and the conditions that file the
+  weekly issue are unchanged. A `|` in a finding's file or message (the `curl | bash` finding has one) is escaped, so it no
+  longer splits the table row (#150).
+- **A workflow file whose merge key holds a sequence key no longer fails the whole scan.** With `--scan-workflows` or
+  `--scan-ci`, a workflow such as `on: {1: x, <<: {? [a] : b}}` made `gopkg.in/yaml.v3` `v3.0.1` panic with "hash of
+  unhashable type", and the scan failed as `internal_panic` with no results, vulnerability findings included.
+  `go.yaml.in/yaml/v3` `v3.0.5` returns this as a parse error, so the file is skipped with a warning and the other
+  workflows are still audited (#192).
+
+### Security Patches
+
+- **Built with Go 1.26.11 instead of 1.26.10**, clearing GO-2026-6859 (`net/http`: an HTTP/1 server can crash from a
+  race between `MaxBytesReader` and the response headers). govulncheck reported it as reachable from unisupply's HTTP
+  client calls; unisupply runs no HTTP server, so it was not exploitable here. Building from source now needs Go 1.26.11
+  or newer, and so does a module that requires the next unisupply release (`go get`, or a library caller of
+  `pkg/runner`), since `go.mod` says `go 1.26.11`. CI tests against Go 1.26.11 and 1.27.4 (1.27.4 is the first 1.27
+  release with the fix).
+- Upgraded `golang.org/x/crypto` `v0.58.0` → `v0.59.0`, clearing GO-2026-5932 (the unmaintained `x/crypto/openpgp`
+  packages), noted in v0.6.0 as having no upstream fix. unisupply does not import openpgp (it uses `x/crypto/ocsp`
+  through UniPDF), so the finding was in the module graph only and did not affect the grade. It also moves
+  `golang.org/x/sync` to `v0.25.0` and `golang.org/x/text` to `v0.44.0` (#192).
+
 ## [0.9.0] - 2026-10-29
 
 Service release. One run now gives everything a service needs: the dependency
@@ -1359,7 +1601,8 @@ First public release, production-ready for supply chain enforcement in CI/CD pip
 - All GitHub API calls use `GITHUB_TOKEN` when present to prevent
   unauthenticated rate-limit abuse.
 
-[Unreleased]: https://github.com/unidoc/unisupply/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/unidoc/unisupply/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/unidoc/unisupply/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/unidoc/unisupply/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/unidoc/unisupply/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/unidoc/unisupply/compare/v0.6.0...v0.7.0

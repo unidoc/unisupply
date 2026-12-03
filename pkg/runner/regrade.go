@@ -27,11 +27,18 @@ import (
 // scanners' own disk caches underneath. With an f, the maintainer analysis (contributors, bus factor), which the grade does not
 // use but the policy and the internal scorer do, is made only for the modules that had no fresh status in f.
 //
+// An analysis made without the advisory lookups (Analysis.AdvisoryLookups "skipped", schema version 2) gets each finding's
+// severity and known-exploited status from a fresh fact or, when f has none, from the grade's own lookup, and its EPSS
+// scores from FIRST; with GradeAdvisoryLookups, so does a finding whose lookup failed in an analysis made with them. Those
+// lookups take the advisory's ID alone, are capped by MaxAdvisoryLookups, and are written to f as they arrive, stamped with
+// the time they were made. A lookup that fails leaves the severity unknown: the grade is Pending when it could change the
+// letter, and the row lists it (grade.RowResult.SeverityUnknown) when it could not.
+//
 // date is the day the grade is for: it is the clock of every age in the result (months of inactivity, days since a fix) and
 // of the facts' freshness; zero means today, UTC. Of the options, Grade reads Timeout, GithubToken, NVDAPIKey,
 // RequireGithubToken, TrustIndexURL, TrustIndexAllowPrivate, StrictArchivedStatus, GradeStdlib, SelfVersion (the analysis's
-// own version when empty) and ResponseHistory. Path, DirectOnly, ScanWorkflows, ScanCI and CalledPass belong to the analysis,
-// and Now is replaced by date.
+// own version when empty), ResponseHistory, GradeAdvisoryLookups, MaxAdvisoryLookups and StoreOwnLookupsOnly. Path,
+// DirectOnly, ScanWorkflows, ScanCI and CalledPass belong to the analysis, and Now is replaced by date.
 //
 // It fails (nil Result) only for an analysis it cannot read (nil, or of another schema), the token precondition and a
 // panic. A grade that cannot be completed is a Result whose Grade is Pending, and whose ScanStatus says why.
@@ -46,8 +53,8 @@ func Grade(ctx context.Context, an *Analysis, f facts.Store, date time.Time, opt
 	if an == nil || an.GoMod == nil || an.Graph == nil {
 		return nil, errors.New("grade: no analysis")
 	}
-	if an.SchemaVersion != AnalysisSchemaVersion {
-		return nil, fmt.Errorf("grade: the analysis has schema version %d, this unisupply reads %d: analyse again", an.SchemaVersion, AnalysisSchemaVersion)
+	if an.SchemaVersion != AnalysisSchemaVersion && an.SchemaVersion != AnalysisSchemaVersionSkippedLookups {
+		return nil, fmt.Errorf("grade: the analysis has schema version %d, this unisupply reads %d and %d: analyse again", an.SchemaVersion, AnalysisSchemaVersion, AnalysisSchemaVersionSkippedLookups)
 	}
 	if date.IsZero() {
 		date = time.Now().UTC().Truncate(24 * time.Hour)
@@ -85,19 +92,41 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 	}
 	// the analysis is read-only: grading changes fix dates and, from the facts, severities
 	vulns := cloneVulns(an.Vulns)
+	if scanInfo.CalledPass == scanner.CalledPassRan {
+		// an analysis stored before findings carried call_path_checked: every finding of a called pass was checked
+		scanner.MarkCallPathChecked(vulns)
+	}
 	fixOpts := scanner.FixDateOptions{Timeout: timeout, Now: func() time.Time { return scanStart }}
-	fr := &factReader{store: f, date: date, analysed: an.AnalysedAt}
+	// An analysis made without the lookups has no word of its own on a fix date either: only the proxy's dates are written.
+	fr := &factReader{store: f, date: date, analysed: an.AnalysedAt, ownOnly: opts.StoreOwnLookupsOnly || an.lookupsSkipped()}
 	// Private modules are the customer's own code: their paths are in no request and no facts store call.
 	private := scanner.NewPrivateModules(opts.PrivatePatterns)
 	privSet, _ := privateModules(graph, private)
 	lookupGraph := publicGraph(graph, privSet)
 
+	// The severities and known-exploited statuses: a newer fact over the analysis's word, then the grade's own lookups, then
+	// the fix dates. An analysis made without the lookups has no word of its own to apply or store.
+	stage := newAdvisoryStage(an, fr, opts, githubToken)
+	kevStale := kevStaleSince(&scanInfo)
+	public := publicVulns(vulns, private)
+	if !stage.skipped {
+		fr.applyAdvisories(ctx, public)
+	}
+	stored := stage.run(ctx, public)
+	stage.markPrivate(vulns, private)
+	if stage.skipped {
+		kevStale = stage.kevStaleSince()
+	}
+	// The date each fix was released (from the module proxy), so a finding can say whether it is inside the response
+	// window. Best effort: a failed lookup leaves the advisory's own date, or none.
+	resolveFixes(ctx, fr, fixOpts, public)
+	if !stage.skipped && !opts.StoreOwnLookupsOnly {
+		fr.storeAdvisories(ctx, public, stored)
+	}
+
 	if len(graph.Dependencies) == 0 {
 		// see analyse: the standard library is graded only when the caller says so
 		emptyVulnErr := vulnScanErr
-		fr.applyAdvisories(ctx, publicVulns(vulns, private))
-		resolveFixes(ctx, fr, fixOpts, publicVulns(vulns, private))
-		fr.storeAdvisories(ctx, publicVulns(vulns, private))
 		calledPassStale := staleCalledPass(an, vulns, opts.GradeStdlib)
 		stdlibVulns := takeStdlibVulns(vulns)
 
@@ -124,22 +153,17 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 			Stdlib:      gradedStdlib(opts, stdlibVulns),
 			VulnScanned: scanMissing == nil, VulnScanReason: errString(scanMissing), StdlibScanned: emptyVulnErr == nil,
 			VulnScanCode: missingCode, VulnScanKind: missingKind, CalledPassStale: calledPassStale, CalledPassNever: calledPassNever(&scanInfo),
-			KEVStaleSince: kevStaleSince(&scanInfo),
+			KEVStaleSince: kevStale,
 		})
 		return &Result{GoMod: gomod, Graph: graph, ProjectScore: projectScore, Grade: g, IntegrityReport: integrityReport,
 			StdlibVulns: stdlibVulns, VulnScanErr: emptyVulnErr,
-			ScanInfo: scanInfoPtr(&scanInfo), KEVStaleSince: kevStaleSince(&scanInfo),
+			ScanInfo: scanInfoPtr(&scanInfo), KEVStaleSince: kevStale,
 			ScanStatus: scanStatusOf(g, emptyVulnErr, false)}, nil
 	}
 
 	// A scan that did not run must not read as clean, whether it came back with an error or only a warning.
 	vulnScanUnavailable := !an.VulnScan.Scanned
 
-	// The date each fix was released (from the module proxy), so a finding can say whether it is inside the response
-	// window. Best effort: a failed lookup leaves the advisory's own date, or none.
-	fr.applyAdvisories(ctx, publicVulns(vulns, private))
-	resolveFixes(ctx, fr, fixOpts, publicVulns(vulns, private))
-	fr.storeAdvisories(ctx, publicVulns(vulns, private))
 	calledPassStale := staleCalledPass(an, vulns, opts.GradeStdlib)
 
 	rep.Stage("Checking maintenance health")
@@ -230,7 +254,7 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 	}
 
 	rep.Stage("Computing risk scores")
-	projectScore := scorer.ScoreAll(scorer.ScoreInput{
+	projectScore := scoreAll(scorer.ScoreInput{
 		Graph:         graph,
 		Vulns:         vulns,
 		Maintenance:   maintenance,
@@ -243,6 +267,9 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 		GoSumMismatch: integrityReport.GoSumVerified == scanner.GoSumVerifiedFalse,
 
 		VulnScanUnavailable: vulnScanUnavailable,
+
+		// the token the scanners used: a rejected one was cleared above
+		GitHubAuthenticated: githubToken != "",
 
 		Now: scanStart,
 	})
@@ -275,7 +302,7 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 		Vulns: vulns, Stdlib: gradedStdlib(opts, stdlibVulns), Maintenance: maintenance,
 		VulnScanned: vulnScanErr == nil, VulnScanReason: errString(vulnScanErr), Interrupted: interrupted,
 		VulnScanCode: vulnCode, VulnScanKind: vulnKind, CalledPassStale: calledPassStale, CalledPassNever: calledPassNever(&scanInfo),
-		StdlibScanned: vulnScanErr == nil, TokenMissing: githubToken == "", KEVStaleSince: kevStaleSince(&scanInfo),
+		StdlibScanned: vulnScanErr == nil, TokenMissing: githubToken == "", KEVStaleSince: kevStale,
 	})
 
 	return &Result{
@@ -288,7 +315,7 @@ func gradeAnalysis(ctx context.Context, an *Analysis, st *analysisState, f facts
 		IntegrityReport: integrityReport,
 		VulnScanErr:     vulnScanErr,
 		ScanInfo:        scanInfoPtr(&scanInfo),
-		KEVStaleSince:   kevStaleSince(&scanInfo),
+		KEVStaleSince:   kevStale,
 		Interrupted:     interrupted,
 		ScanStatus:      scanStatusOf(gradeResult, vulnScanErr, interrupted),
 

@@ -18,6 +18,9 @@ type factReader struct {
 	policy   facts.Policy
 	date     time.Time
 	analysed time.Time
+	// ownOnly makes the grade write only what it looked up itself: set by Options.StoreOwnLookupsOnly and for every analysis
+	// made without the advisory lookups.
+	ownOnly bool
 }
 
 func (fr *factReader) active() bool { return fr != nil && fr.store != nil }
@@ -126,8 +129,9 @@ func (fr *factReader) applyAdvisories(ctx context.Context, vulns map[string][]sc
 }
 
 // storeAdvisories writes what the analysis knows of each advisory, as of the time it was made, unless the store already has
-// something newer.
-func (fr *factReader) storeAdvisories(ctx context.Context, vulns map[string][]scanner.Vulnerability) {
+// something newer. The IDs in skip (those whose answer the grade's own lookups stored) are left alone: the analysis's date
+// must not restamp the grade's answer.
+func (fr *factReader) storeAdvisories(ctx context.Context, vulns map[string][]scanner.Vulnerability, skip map[string]bool) {
 	if !fr.active() {
 		return
 	}
@@ -135,7 +139,7 @@ func (fr *factReader) storeAdvisories(ctx context.Context, vulns map[string][]sc
 	for _, list := range vulns {
 		for i := range list {
 			v := &list[i]
-			if seen[v.ID] {
+			if seen[v.ID] || skip[v.ID] {
 				continue
 			}
 			seen[v.ID] = true
@@ -180,13 +184,18 @@ func resolveFixes(ctx context.Context, fr *factReader, opts scanner.FixDateOptio
 		var todo []int
 		for i := range list {
 			v := &list[i]
-			v.FixReleasedAt, v.FixDateSource = nil, ""
+			// the Go release a fix needs is the grade's word too: set below from the store or its own lookup (none for the
+			// standard library)
+			v.FixReleasedAt, v.FixDateSource, v.FixRequiresGo = nil, "", ""
 			if v.FixedVersion == "" {
 				continue
 			}
 			if fx, ok, err := fr.store.GetFix(ctx, path, v.FixedVersion); err == nil && ok && facts.Fresh(fx.FetchedAt, fr.date, fr.pol().Fix) {
 				t := fx.ReleasedAt
-				v.FixReleasedAt, v.FixDateSource, v.FixRequiresGo = &t, fx.Source, fx.RequiresGo
+				v.FixReleasedAt, v.FixDateSource = &t, fx.Source
+				if path != stdlibModule {
+					v.FixRequiresGo = fx.RequiresGo
+				}
 				v.DaysUnpatched = daysBetween(fr.date, t)
 				continue
 			}
@@ -211,6 +220,10 @@ func resolveFixes(ctx context.Context, fr *factReader, opts scanner.FixDateOptio
 			v := &sub[j]
 			// a fix with no date, or whose go.mod could not be read, is asked for again next time
 			if v.FixReleasedAt == nil || v.FixDateSource == "" || (v.FixRequiresGo == "" && path != stdlibModule) {
+				continue
+			}
+			// a date that is the advisory's, not the proxy's, is the analysis's word
+			if fr.ownOnly && v.FixDateSource != scanner.FixDateModuleProxy {
 				continue
 			}
 			_ = fr.store.PutFix(ctx, &facts.Fix{Module: path, Version: v.FixedVersion, ReleasedAt: *v.FixReleasedAt, Source: v.FixDateSource, RequiresGo: v.FixRequiresGo, FetchedAt: fr.date})
