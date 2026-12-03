@@ -47,8 +47,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **`import_path`** (list of package import paths, on an `imported` finding) is the shortest chain of imports from one of the
   project's own packages (the first entry) to the vulnerable package (the last), for example `example.com/app/cmd/app`,
   `github.com/some/dep`, `golang.org/x/net/html`. It is in `dependencies[].vulnerabilities[]`, `stdlib_vulnerabilities[]` and
-  the stored analysis (`--analysis-out`). It comes from the production package graph (no test files) of `scan.platform`, the
-  union of the `CGO_ENABLED=0` and `=1` listings, taken from the `go list -deps` runs that already classify build membership.
+  the stored analysis (`--analysis-out`). It comes from the production package graph (no test files) of `scan.platform`, taken
+  from the `go list -deps` runs that already classify build membership. The listing is the one for the `CGO_ENABLED` setting
+  the go command resolves in the project (`go env CGO_ENABLED`), which is what govulncheck scans with, so the chain does not
+  run through a `//go:build cgo` file the scan did not compile. If that listing failed or listed no package, or the setting
+  cannot be read, the union of the `CGO_ENABLED=0` and `=1` listings is used, and when a finding's chain comes from it a
+  project note (`notes` in the JSON) says so and why.
   Equally short chains are ordered by package path, so the same tree gives the same chain, and when an advisory names several
   packages the chain leads to the nearest. It is absent with `--direct-only`, when the package listing is unavailable (for
   example `--offline` with a cold module cache), when the scan's platform is not one of the six listed targets (darwin, linux
@@ -145,6 +149,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Bug Fixes
 
+- **`scan.platform` is now the platform the go command resolves in the project.** It came from `GOOS` and `GOARCH` in the
+  environment, or the platform unisupply was built for, while govulncheck loads the packages through the go command, which
+  also applies a `go env -w GOOS=...` setting and, when nothing is set, the toolchain's own platform (a darwin/amd64
+  unisupply under Rosetta with an arm64 Go). `scan.platform` could then name a platform the scan did not use. It is now read
+  with `go env` in the project, and the import chain (`import_path`) comes from that platform's listing; the old rule
+  applies only when `go env` fails. Nothing changes when `GOOS` and `GOARCH` are set in the environment, or when neither is
+  set anywhere and the Go toolchain is built for the same platform as unisupply. The resolver's `go env` call now runs
+  before the listings, and it, the vulnerability scan's `go env` calls and the `go env GOVERSION` that reads the Go release
+  the standard library is graded at show in `--network-log` as `NET SUBPROCESS` lines, since any of them can download the
+  toolchain a go.mod names. The last one also ran without the `--offline` settings, so offline it could download that
+  toolchain through the proxy; it now runs with them like the other go commands (#155).
 - **An empty `GOVERSION=` in the environment no longer sends the standard library scan to the wrong Go.** govulncheck takes
   the last `GOVERSION` entry and, when it is empty, runs `go env` in the directory unisupply was started from; unisupply
   counted the empty entry as set and did not add the project's Go, so the standard-library findings could belong to a

@@ -334,8 +334,8 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 		for _, w := range vulnWarnings {
 			rep.Warn("%s", w)
 		}
+		addImportPaths(rep, graph, vulns, scanInfo.Platform)
 		rep.Done("%d standard library advisories", len(vulns["stdlib"]))
-		fillImportPaths(vulns, graph.Packages, scanInfo.Platform)
 		an.Vulns, an.VulnWarnings = vulns, vulnWarnings
 		an.VulnScan = vulnOutcomeOf(vulnScanned, emptyVulnErr)
 		st.vulnErr = emptyVulnErr
@@ -359,8 +359,8 @@ func analyse(ctx context.Context, opts *Options, withIndex bool) (*Analysis, *an
 		for _, w := range vulnWarnings {
 			rep.Warn("%s", w)
 		}
+		addImportPaths(rep, graph, vulns, scanInfo.Platform)
 		rep.Done("%d affected modules", len(vulns))
-		fillImportPaths(vulns, graph.Packages, scanInfo.Platform)
 		an.Vulns, an.VulnWarnings = vulns, vulnWarnings
 		an.VulnScan = vulnOutcomeOf(vulnScanned, vulnScanErr)
 		st.vulnErr = vulnScanErr

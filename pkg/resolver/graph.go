@@ -100,7 +100,9 @@ type Graph struct {
 	Notes []string `json:"notes,omitempty"`
 
 	// Packages is the production import graph of the scan target (see PackageGraph), kept so that a finding can name
-	// the chain of imports that leads to a vulnerable package. It is not serialized. It is nil with --direct-only,
+	// the chain of imports that leads to a vulnerable package. It is listed with the CGO_ENABLED setting the go command
+	// resolves, the one govulncheck scans with, or is the union of both listings when that cannot be used. It is not
+	// serialized. It is nil with --direct-only,
 	// when classification is unavailable (go list failed on every platform), and when the scan target is not one of
 	// the listed targets (for example GOOS=freebsd or linux/386): no extra go list run is made for it.
 	Packages *PackageGraph `json:"-"`
@@ -222,13 +224,11 @@ func Resolve(ctx context.Context, gomodPath string, directOnly bool) (*Graph, []
 	// vendor-only mode, network issue), IsTestOnly and InBuild stay nil on all
 	// deps and a warning is appended so the caller knows the classification
 	// cannot be applied. Tolerated package errors are only a note.
-	listWarn, listNote := classifyTestOnlyDeps(ctx, filepath.Dir(gomodPath), graph)
+	listWarn, listNotes := classifyTestOnlyDeps(ctx, filepath.Dir(gomodPath), graph)
 	if listWarn != "" {
 		warnings = append(warnings, listWarn)
 	}
-	if listNote != "" {
-		graph.Notes = append(graph.Notes, listNote)
-	}
+	graph.Notes = append(graph.Notes, listNotes...)
 
 	return graph, warnings, nil
 }
@@ -392,7 +392,8 @@ type listRun struct {
 	test   bool // include the main module's tests (-test)
 
 	// graph asks for the package import graph too (see PackageGraph). It is set only on the production runs of the
-	// scan target, so the other runs keep the smaller output.
+	// scan target, both CGO settings, so the other runs keep the smaller output. Which of the two graphs is kept is
+	// decided afterwards, from the CGO_ENABLED setting the go command resolves.
 	graph bool
 }
 
@@ -436,9 +437,8 @@ type platformList struct {
 	unresolved   []string
 	err          error
 
-	// pkgRoots and pkgEdges are the union of the package graphs of the runs that listed them (see addGraph).
-	pkgRoots map[string]struct{}
-	pkgEdges map[string]map[string]struct{}
+	// pkgRuns holds the package graph of each production run that asked for one, by its CGO setting (see addGraph).
+	pkgRuns map[bool]*runGraph
 
 	// needsModUpdate is true when any run of this target reported that go.mod
 	// or go.sum needs updating.
@@ -535,7 +535,12 @@ func (p *platformList) failure() string {
 // platform fails is classification unavailable: all fields stay nil and the
 // warning says so, because under-discounting is safer than a silent wrong
 // discount on an unverified classification.
-func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warning, note string) {
+//
+// The target whose production listing also gives graph.Packages (the chain graph behind import_path) is the platform
+// the go command resolves in dir, read with go env before the listings together with the cgo setting that picks the
+// listing (see PackageGraph). When go env fails, the platform is GOOS/GOARCH or unisupply's own (scanTarget) and the
+// two cgo listings are merged. A merged chain graph carries a note saying why (PackageGraph.MergedNote).
+func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warning string, notes []string) {
 	// Offline runs the toolchain with GOPROXY=off, so `go list` fails whenever
 	// the module cache is cold. That is the mode working as designed, not a
 	// broken environment, so say so rather than report it as a fault.
@@ -549,7 +554,11 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 		return fmt.Sprintf("go list failed on every platform; test-only classification unavailable (IsTestOnly and InBuild will be nil for all deps): %s", strings.Join(failures, "; "))
 	}
 
-	platforms, tolerated := listPlatforms(ctx, dir)
+	target, envErr := goEnvTarget(ctx, dir)
+	if envErr != nil {
+		target = goTarget{platform: scanTarget()}
+	}
+	platforms, tolerated := listPlatforms(ctx, dir, target.platform)
 
 	var failed []string // "GOOS=x GOARCH=y (reason)"
 	var okTargets []string
@@ -563,11 +572,16 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 		needsModUpdate = needsModUpdate || p.needsModUpdate
 	}
 	if len(okTargets) == 0 {
-		return unavailable(failed, needsModUpdate), ""
+		return unavailable(failed, needsModUpdate), nil
 	}
 	for _, p := range platforms {
-		if p.name() == scanTarget() {
-			graph.Packages = p.packageGraph()
+		if p.name() == target.platform {
+			// govulncheck scans with the cgo setting the go command resolves in the project, so the graph is that
+			// listing's; otherwise the merged graph is used (see packageGraph) and its MergedNote says why.
+			graph.Packages = p.packageGraph(target.cgo)
+			if graph.Packages != nil {
+				graph.Packages.MergedNote = mergedGraphNote(graph.Packages, target.cgo, envErr)
+			}
 		}
 	}
 	partial := len(failed) > 0
@@ -585,7 +599,7 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 		}
 	}
 	if !listed {
-		return "go list returned no module paths; test-only classification unavailable", ""
+		return "go list returned no module paths; test-only classification unavailable", notes
 	}
 
 	// membership returns the GOOS values on which modPath is in a production
@@ -665,9 +679,9 @@ func classifyTestOnlyDeps(ctx context.Context, dir string, graph *Graph) (warnin
 			strings.Join(failed, "; "), strings.Join(okTargets, ","))
 	}
 	if len(tolerated) > 0 {
-		note = "go list reported package errors that do not affect module classification: " + strings.Join(tolerated, "; ")
+		notes = append(notes, "go list reported package errors that do not affect module classification: "+strings.Join(tolerated, "; "))
 	}
-	return warning, note
+	return warning, notes
 }
 
 // goModListed returns the set of module paths the main go.mod requires (direct
@@ -730,8 +744,8 @@ func reachableFrom(graph *Graph, seeds []string) map[string]bool {
 	return seen
 }
 
-// listRuns returns the runs of listPlatforms. The production runs of scanTarget, if it is one of the listed targets,
-// also list the package import graph.
+// listRuns returns the runs of listPlatforms. The production runs of scanTarget ("goos/goarch"), if it is one of the
+// listed targets, also list the package import graph.
 func listRuns(scanTarget string) []listRun {
 	runs := make([]listRun, 0, len(listGOOS)*len(listGOARCH)*4)
 	for _, goos := range listGOOS {
@@ -751,9 +765,9 @@ func listRuns(scanTarget string) []listRun {
 // of listGOOS and listGOARCH with CGO_ENABLED=0 and CGO_ENABLED=1 (24 `go list`
 // runs, at most maxParallelLists at once) and merges them per target, ordered
 // by GOOS then GOARCH. It also returns the deduplicated, sorted per-package
-// errors the runs tolerated.
-func listPlatforms(ctx context.Context, dir string) (platforms []*platformList, tolerated []string) {
-	runs := listRuns(scanTarget())
+// errors the runs tolerated. The production runs of target ("goos/goarch") also list the package graph.
+func listPlatforms(ctx context.Context, dir, target string) (platforms []*platformList, tolerated []string) {
+	runs := listRuns(target)
 
 	results := make([]listResult, len(runs))
 	sem := make(chan struct{}, maxParallelLists)
@@ -790,7 +804,7 @@ func listPlatforms(ctx context.Context, dir string) (platforms []*platformList, 
 		}
 		maps.Copy(dst, res.mods)
 		if run.graph {
-			p.addGraph(res)
+			p.addGraph(run.cgo, res)
 		}
 		if res.err != nil && p.err == nil {
 			p.err = res.err

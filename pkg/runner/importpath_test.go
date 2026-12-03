@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/unidoc/unisupply/pkg/progress"
 	"github.com/unidoc/unisupply/pkg/resolver"
 	"github.com/unidoc/unisupply/pkg/scanner"
 )
@@ -44,7 +46,9 @@ func importedFindings() map[string][]scanner.Vulnerability {
 
 func TestFillImportPaths(t *testing.T) {
 	vulns := importedFindings()
-	fillImportPaths(vulns, testPackageGraph(), "linux/amd64")
+	if n := fillImportPaths(vulns, testPackageGraph(), "linux/amd64"); n != 2 {
+		t.Errorf("fillImportPaths = %d, want 2 (the findings given a chain)", n)
+	}
 
 	want := map[string][]string{
 		"GO-T-0001": {"example.com/app/cmd/app", "example.com/dep", "example.com/dep/vuln"},
@@ -73,7 +77,9 @@ func TestFillImportPaths_Guards(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			vulns := importedFindings()
-			fillImportPaths(vulns, tt.pg, tt.platform)
+			if n := fillImportPaths(vulns, tt.pg, tt.platform); n != 0 {
+				t.Errorf("fillImportPaths = %d, want 0", n)
+			}
 			for mod, list := range vulns {
 				for _, v := range list {
 					if v.ImportPath != nil {
@@ -86,12 +92,78 @@ func TestFillImportPaths_Guards(t *testing.T) {
 	fillImportPaths(nil, testPackageGraph(), "linux/amd64") // a nil map is fine
 }
 
-// importHostTarget is the "goos/goarch" a scan on this machine reports, with the environment overrides cleared. It
-// skips the test when the host is not one of the targets the resolver lists, because the graph is kept for those only.
+// stepRecorder is a progress.Reporter that keeps the Step lines.
+type stepRecorder struct {
+	progress.Reporter
+	steps []string
+}
+
+func (r *stepRecorder) Step(format string, args ...any) {
+	r.steps = append(r.steps, fmt.Sprintf(format, args...))
+}
+
+// TestAddImportPaths_MergedNote checks that the merged graph's note is added to Graph.Notes and the progress output
+// only when a finding got its chain from that graph: not when no finding is imported, not when no chain is found, not
+// when the scan ran on another platform, and never for the graph of one listing.
+func TestAddImportPaths_MergedNote(t *testing.T) {
+	const note = "import_path on linux/amd64 comes from the CGO_ENABLED=0 and CGO_ENABLED=1 listings merged, because ..."
+	merged := func() *resolver.PackageGraph {
+		pg := testPackageGraph()
+		pg.MergedNote = note
+		return pg
+	}
+	oneListing := func() *resolver.PackageGraph {
+		pg := testPackageGraph()
+		pg.CgoEnabled = "0"
+		return pg
+	}
+	unreachable := func() map[string][]scanner.Vulnerability {
+		return map[string][]scanner.Vulnerability{
+			"example.com/other": {{ID: "GO-T-0006", Reachability: "imported", ImportedPackages: []string{"example.com/other/vuln"}}},
+		}
+	}
+	tests := []struct {
+		name     string
+		pg       *resolver.PackageGraph
+		vulns    map[string][]scanner.Vulnerability
+		platform string
+		want     bool
+	}{
+		{"merged graph, a chain set", merged(), importedFindings(), "linux/amd64", true},
+		{"merged graph, no finding", merged(), nil, "linux/amd64", false},
+		{"merged graph, no chain found", merged(), unreachable(), "linux/amd64", false},
+		{"merged graph, scan on another platform", merged(), importedFindings(), "darwin/arm64", false},
+		{"one listing, a chain set", oneListing(), importedFindings(), "linux/amd64", false},
+		{"no graph", nil, importedFindings(), "linux/amd64", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			graph := &resolver.Graph{Packages: tt.pg, Notes: []string{"an earlier note"}}
+			rep := &stepRecorder{Reporter: progress.From(context.Background())}
+			addImportPaths(rep, graph, tt.vulns, tt.platform)
+
+			wantNotes, wantSteps := []string{"an earlier note"}, []string(nil)
+			if tt.want {
+				wantNotes, wantSteps = append(wantNotes, note), []string{note}
+			}
+			if !slices.Equal(graph.Notes, wantNotes) {
+				t.Errorf("Notes = %q, want %q", graph.Notes, wantNotes)
+			}
+			if !slices.Equal(rep.steps, wantSteps) {
+				t.Errorf("progress steps = %q, want %q", rep.steps, wantSteps)
+			}
+		})
+	}
+}
+
+// importHostTarget is the "goos/goarch" the test binary was built for. It sets GOOS and GOARCH to it, so that the
+// platform go env resolves for the graph is the one the stub scan reports; with them cleared go env prints the
+// toolchain's own platform, which differs in a cross-arch run (GOARCH=amd64 go test on an arm64 Mac). It skips the
+// test when the target is not one the resolver lists, because the graph is kept for those only.
 func importHostTarget(t *testing.T) string {
 	t.Helper()
-	t.Setenv("GOOS", "")
-	t.Setenv("GOARCH", "")
+	t.Setenv("GOOS", runtime.GOOS)
+	t.Setenv("GOARCH", runtime.GOARCH)
 	host := runtime.GOOS + "/" + runtime.GOARCH
 	if !slices.Contains([]string{"darwin", "linux", "windows"}, runtime.GOOS) || !slices.Contains([]string{"amd64", "arm64"}, runtime.GOARCH) {
 		t.Skipf("host target %s is not one the resolver lists", host)

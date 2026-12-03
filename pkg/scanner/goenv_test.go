@@ -3,11 +3,14 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/unidoc/unisupply/pkg/netlog"
 )
 
 func TestGovulncheckEnv(t *testing.T) {
@@ -198,6 +201,31 @@ func TestResolveGoEnv_CgoEnabled(t *testing.T) {
 	}
 }
 
+// GOOS and GOARCH come from go env, so a `go env -w` setting (the GOENV file) counts when the environment sets neither.
+func TestResolveGoEnv_Platform(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOOS", "")
+	t.Setenv("GOARCH", "")
+	goenv := filepath.Join(t.TempDir(), "goenv")
+	if err := os.WriteFile(goenv, []byte("GOOS=plan9\nGOARCH=amd64\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOENV", goenv)
+	env, err := resolveGoEnv(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("resolveGoEnv: %v", err)
+	}
+	if env.goos != "plan9" || env.goarch != "amd64" {
+		t.Errorf("goos/goarch = %q/%q, want plan9/amd64 from the GOENV file", env.goos, env.goarch)
+	}
+	if got := scanPlatform(env, true); got != "plan9/amd64" {
+		t.Errorf("scanPlatform = %q, want plan9/amd64", got)
+	}
+}
+
 // GOMODCACHE comes from go env too, so a cache that the scan's environment moves shows in it.
 func TestResolveGoEnv_ModCache(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
@@ -225,6 +253,34 @@ func TestResolveGoEnv_EmptyDirUsesProcessDirectory(t *testing.T) {
 	}
 	if env.version == "" || env.root == "" {
 		t.Errorf("got empty values: %q, %q", env.version, env.root)
+	}
+}
+
+// TestResolveGoEnv_NetworkLog checks that both go env calls show in --network-log as a NET SUBPROCESS line saying
+// where they run, since either can download a toolchain. Not parallel: netlog is a process-wide sink.
+func TestResolveGoEnv_NetworkLog(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH")
+	}
+	var buf bytes.Buffer
+	netlog.Enable(&buf)
+	t.Cleanup(netlog.Disable)
+
+	if _, err := resolveGoEnv(context.Background(), t.TempDir()); err != nil {
+		t.Fatalf("resolveGoEnv(project): %v", err)
+	}
+	if _, err := resolveGoEnv(context.Background(), ""); err != nil {
+		t.Fatalf("resolveGoEnv(\"\"): %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want two NET lines, got %d: %q", len(lines), buf.String())
+	}
+	for i, where := range []string{"in the project", "in unisupply's working directory"} {
+		if !strings.HasPrefix(lines[i], "NET SUBPROCESS go env -json GOVERSION") || !strings.Contains(lines[i], where) ||
+			!strings.Contains(lines[i], "GOTOOLCHAIN") {
+			t.Errorf("line %d = %q, want a NET SUBPROCESS go env line %s naming GOTOOLCHAIN", i, lines[i], where)
+		}
 	}
 }
 

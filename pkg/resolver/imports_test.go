@@ -10,13 +10,16 @@ import (
 	"testing"
 )
 
-// hostTarget is the "goos/goarch" of the machine running the tests, with the
-// environment overrides cleared so that scanTarget() is the host too. It skips
-// the test when the host is not one of the listed targets.
+// hostTarget is the "goos/goarch" the test binary was built for. It sets GOOS and
+// GOARCH to it, so that the target go env resolves (and the scanTarget()
+// fallback) is that one too; setGoEnv turns the GOENV file off. Clearing them
+// would not do: go env then prints the toolchain's own platform, which differs
+// from the binary's in a cross-arch run (GOARCH=amd64 go test on an arm64 Mac).
+// It skips the test when the target is not one of the listed targets.
 func hostTarget(t *testing.T) string {
 	t.Helper()
-	t.Setenv("GOOS", "")
-	t.Setenv("GOARCH", "")
+	t.Setenv("GOOS", runtime.GOOS)
+	t.Setenv("GOARCH", runtime.GOARCH)
 	host := runtime.GOOS + "/" + runtime.GOARCH
 	if !slices.Contains(listTargets(), host) {
 		t.Skipf("host target %s is not one of the listed targets", host)
@@ -83,8 +86,8 @@ func TestResolvePackageGraphChain(t *testing.T) {
 	if g.Packages.Platform != host {
 		t.Errorf("Platform = %q, want %q", g.Packages.Platform, host)
 	}
-	if g.Packages.Partial {
-		t.Error("Partial = true, want false for a clean listing")
+	if g.Packages.CgoEnabled != "0" && g.Packages.CgoEnabled != "1" {
+		t.Errorf("CgoEnabled = %q, want the setting the go command resolves", g.Packages.CgoEnabled)
 	}
 	if want := []string{"example.com/main/cmd/x"}; !slices.Equal(g.Packages.Roots, want) {
 		t.Errorf("Roots = %v, want %v", g.Packages.Roots, want)
@@ -256,43 +259,341 @@ func TestShortestImportPathCycle(t *testing.T) {
 	}
 }
 
-// TestPlatformPackageGraph checks how a target's runs merge into one graph:
-// the union of the cgo runs, sorted and deduplicated, and Partial from the
-// target's cleanliness.
+// TestPlatformPackageGraph checks how a target's runs become one graph: the listing of the CGO setting asked for when
+// that run succeeded and listed packages, otherwise the union of both runs, sorted and deduplicated.
 func TestPlatformPackageGraph(t *testing.T) {
-	p := &platformList{goos: "linux", goarch: "amd64"}
-	p.addGraph(listResult{
+	cgoOff := listResult{
 		roots: []string{"app/z", "app/a"},
 		edges: map[string][]string{"app/a": {"x", "y"}, "app/z": {"y"}},
-	})
-	p.addGraph(listResult{
+	}
+	cgoOn := listResult{
 		roots: []string{"app/a", "app/cgo"},
 		edges: map[string][]string{"app/a": {"y", "w"}, "app/cgo": {"C"}},
+	}
+	build := func(off, on listResult) *platformList {
+		p := &platformList{goos: "linux", goarch: "amd64"}
+		p.addGraph(false, off)
+		p.addGraph(true, on)
+		return p
+	}
+
+	t.Run("each setting gets its own run", func(t *testing.T) {
+		p := build(cgoOff, cgoOn)
+		pg := p.packageGraph("0")
+		if pg == nil || pg.Platform != "linux/amd64" || pg.CgoEnabled != "0" {
+			t.Fatalf("packageGraph(0) = %+v, want the linux/amd64 graph of CGO 0", pg)
+		}
+		if want := []string{"app/a", "app/z"}; !slices.Equal(pg.Roots, want) {
+			t.Errorf("Roots = %v, want %v", pg.Roots, want)
+		}
+		if want := []string{"x", "y"}; !slices.Equal(pg.Imports["app/a"], want) {
+			t.Errorf("Imports[app/a] = %v, want %v", pg.Imports["app/a"], want)
+		}
+		pg = p.packageGraph("1")
+		if pg == nil || pg.CgoEnabled != "1" {
+			t.Fatalf("packageGraph(1) = %+v, want the graph of CGO 1", pg)
+		}
+		if want := []string{"app/a", "app/cgo"}; !slices.Equal(pg.Roots, want) {
+			t.Errorf("Roots = %v, want %v", pg.Roots, want)
+		}
+		if want := []string{"w", "y"}; !slices.Equal(pg.Imports["app/a"], want) {
+			t.Errorf("Imports[app/a] = %v, want %v", pg.Imports["app/a"], want)
+		}
 	})
-	pg := p.packageGraph()
-	if pg == nil {
-		t.Fatal("packageGraph() = nil")
-	}
-	if pg.Platform != "linux/amd64" {
-		t.Errorf("Platform = %q", pg.Platform)
-	}
-	if want := []string{"app/a", "app/cgo", "app/z"}; !slices.Equal(pg.Roots, want) {
-		t.Errorf("Roots = %v, want %v", pg.Roots, want)
-	}
-	if want := []string{"w", "x", "y"}; !slices.Equal(pg.Imports["app/a"], want) {
-		t.Errorf("Imports[app/a] = %v, want %v", pg.Imports["app/a"], want)
-	}
-	if pg.Partial {
-		t.Error("Partial = true for a clean target")
+
+	merged := func(t *testing.T, pg *PackageGraph) {
+		t.Helper()
+		if pg == nil {
+			t.Fatal("packageGraph() = nil, want the merged graph")
+		}
+		if pg.CgoEnabled != "" {
+			t.Errorf("CgoEnabled = %q, want empty for the merged graph", pg.CgoEnabled)
+		}
+		if want := []string{"app/a", "app/cgo", "app/z"}; !slices.Equal(pg.Roots, want) {
+			t.Errorf("Roots = %v, want %v", pg.Roots, want)
+		}
+		if want := []string{"w", "x", "y"}; !slices.Equal(pg.Imports["app/a"], want) {
+			t.Errorf("Imports[app/a] = %v, want %v", pg.Imports["app/a"], want)
+		}
 	}
 
-	p.err = errors.New("a run failed")
-	if pg := p.packageGraph(); pg == nil || !pg.Partial {
-		t.Errorf("packageGraph() of a failed target = %+v, want a Partial graph", pg)
-	}
+	t.Run("no setting resolved: merged", func(t *testing.T) {
+		merged(t, build(cgoOff, cgoOn).packageGraph(""))
+	})
+	t.Run("the matching run failed: merged", func(t *testing.T) {
+		failed := cgoOff
+		failed.err = errors.New("a run failed")
+		merged(t, build(failed, cgoOn).packageGraph("0"))
+	})
+	t.Run("the matching run listed nothing: merged", func(t *testing.T) {
+		pg := build(listResult{}, cgoOn).packageGraph("0")
+		if pg == nil || pg.CgoEnabled != "" || !slices.Equal(pg.Roots, cgoOn.roots) {
+			t.Errorf("packageGraph(0) = %+v, want the merged graph (here CGO 1's packages)", pg)
+		}
+	})
+	t.Run("the other run failed: the matching one is used", func(t *testing.T) {
+		failed := cgoOn
+		failed.err = errors.New("a run failed")
+		if pg := build(cgoOff, failed).packageGraph("0"); pg == nil || pg.CgoEnabled != "0" {
+			t.Errorf("packageGraph(0) = %+v, want the graph of CGO 0", pg)
+		}
+	})
+	t.Run("an unknown setting: merged", func(t *testing.T) {
+		merged(t, build(cgoOff, cgoOn).packageGraph("2"))
+	})
+	t.Run("no listed package: nil", func(t *testing.T) {
+		for _, cgo := range []string{"", "0", "1"} {
+			if pg := (&platformList{goos: "linux", goarch: "amd64"}).packageGraph(cgo); pg != nil {
+				t.Errorf("packageGraph(%q) with no listed package = %+v, want nil", cgo, pg)
+			}
+		}
+	})
+}
 
-	if pg := (&platformList{goos: "linux", goarch: "amd64"}).packageGraph(); pg != nil {
-		t.Errorf("packageGraph() with no listed package = %+v, want nil", pg)
+// cgoFixture is a main module whose cmd/x imports stub dependency a (a long way to b/vuln) and internal/cg, whose
+// //go:build cgo file imports b/vuln directly. With cgo the shortest chain starts at internal/cg (every package of the
+// main module is a root); without it the chain runs from cmd/x through a.
+func cgoFixture() (fixture, map[string]stubOpts, map[string]string) {
+	return fixture{
+			direct:   []string{"a"},
+			indirect: []string{"b"},
+			files: map[string]string{
+				"cmd/x/main.go":         "package main\n\n" + imp("example.com/a", "example.com/main/internal/cg") + "\nfunc main() {}\n",
+				"internal/cg/cg.go":     "package cg\n",
+				"internal/cg/cg_cgo.go": "//go:build cgo\n\npackage cg\n\n" + imp("example.com/b/vuln"),
+			},
+		},
+		map[string]stubOpts{"a": {requires: []string{"b"}}, "b": {}},
+		map[string]string{
+			"a/a.go":         "package a\n\n" + imp("example.com/a/mid"),
+			"a/mid/mid.go":   "package mid\n\n" + imp("example.com/b/vuln"),
+			"b/vuln/vuln.go": "package vuln\n",
+		}
+}
+
+// TestResolvePackageGraphFollowsCgo checks that the chain comes from the listing of the CGO setting the go command
+// resolves, which is what govulncheck scans with, and not from the union of both listings.
+func TestResolvePackageGraphFollowsCgo(t *testing.T) {
+	hostTarget(t)
+	const vuln = "example.com/b/vuln"
+	viaA := []string{"example.com/main/cmd/x", "example.com/a", "example.com/a/mid", vuln}
+	viaCg := []string{"example.com/main/internal/cg", vuln} // a root itself: every package of the main module is one
+
+	for _, tt := range []struct {
+		cgo  string
+		want []string
+	}{
+		{"0", viaA},
+		{"1", viaCg},
+	} {
+		t.Run("CGO_ENABLED="+tt.cgo, func(t *testing.T) {
+			t.Setenv("CGO_ENABLED", tt.cgo)
+			fx, stubs, extra := cgoFixture()
+			g := resolveImports(t, fx, stubs, extra, false)
+			if g.Packages == nil {
+				t.Fatal("Graph.Packages is nil")
+			}
+			if g.Packages.CgoEnabled != tt.cgo {
+				t.Errorf("CgoEnabled = %q, want %q", g.Packages.CgoEnabled, tt.cgo)
+			}
+			if got := g.Packages.ShortestImportPath([]string{vuln}); !slices.Equal(got, tt.want) {
+				t.Errorf("ShortestImportPath = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// stubGoEnvTarget replaces goEnvTarget for the test and counts its calls.
+func stubGoEnvTarget(t *testing.T, f func() (goTarget, error)) *int {
+	t.Helper()
+	prev := goEnvTarget
+	t.Cleanup(func() { goEnvTarget = prev })
+	called := new(int)
+	goEnvTarget = func(context.Context, string) (goTarget, error) {
+		*called++
+		return f()
+	}
+	return called
+}
+
+// TestResolvePackageGraphGoEnvFails checks the fallback: when go env cannot be read, the platform comes from the
+// environment and the merged graph is used, so the shortest chain may run through the cgo-only file; the graph says it
+// is merged and its MergedNote says why. The note is not in Graph.Notes: the runner adds it once a chain uses the graph.
+func TestResolvePackageGraphGoEnvFails(t *testing.T) {
+	host := hostTarget(t)
+	t.Setenv("CGO_ENABLED", "0")
+	called := stubGoEnvTarget(t, func() (goTarget, error) { return goTarget{}, errors.New("go env: no go command") })
+
+	fx, stubs, extra := cgoFixture()
+	g := resolveImports(t, fx, stubs, extra, false)
+	if *called != 1 {
+		t.Errorf("go env was read %d times, want once per Resolve", *called)
+	}
+	if g.Packages == nil {
+		t.Fatal("Graph.Packages is nil, want the merged graph")
+	}
+	if g.Packages.Platform != host {
+		t.Errorf("Platform = %q, want %q (the environment rule)", g.Packages.Platform, host)
+	}
+	if g.Packages.CgoEnabled != "" {
+		t.Errorf("CgoEnabled = %q, want empty for the merged graph", g.Packages.CgoEnabled)
+	}
+	want := []string{"example.com/main/internal/cg", "example.com/b/vuln"}
+	if got := g.Packages.ShortestImportPath([]string{"example.com/b/vuln"}); !slices.Equal(got, want) {
+		t.Errorf("ShortestImportPath = %v, want %v (the merged graph)", got, want)
+	}
+	if n := g.Packages.MergedNote; !strings.Contains(n, "merged") || !strings.Contains(n, "no go command") {
+		t.Errorf("MergedNote = %q, want one saying the chain graph is merged because go env failed", n)
+	}
+	if hasNote(g, "merged") {
+		t.Errorf("Notes = %q, want no merged-graph note before a chain uses the graph", g.Notes)
+	}
+}
+
+// TestResolvePackageGraphUnknownCgo checks that a CGO_ENABLED value other than 0 or 1 gives the merged graph and a
+// MergedNote naming the value.
+func TestResolvePackageGraphUnknownCgo(t *testing.T) {
+	host := hostTarget(t)
+	stubGoEnvTarget(t, func() (goTarget, error) { return goTarget{platform: host, cgo: "2"}, nil })
+
+	fx, stubs, extra := cgoFixture()
+	g := resolveImports(t, fx, stubs, extra, false)
+	if g.Packages == nil || g.Packages.CgoEnabled != "" {
+		t.Fatalf("Graph.Packages = %+v, want the merged graph", g.Packages)
+	}
+	if n := g.Packages.MergedNote; !strings.Contains(n, "merged") || !strings.Contains(n, `CGO_ENABLED="2"`) {
+		t.Errorf("MergedNote = %q, want one naming CGO_ENABLED=\"2\"", n)
+	}
+}
+
+// TestResolvePackageGraphNoNoteForOneListing checks that the graph of one CGO listing adds no note.
+func TestResolvePackageGraphNoNoteForOneListing(t *testing.T) {
+	hostTarget(t)
+	t.Setenv("CGO_ENABLED", "0")
+	fx, stubs, extra := cgoFixture()
+	g := resolveImports(t, fx, stubs, extra, false)
+	if g.Packages == nil || g.Packages.CgoEnabled != "0" {
+		t.Fatalf("Graph.Packages = %+v, want the CGO_ENABLED=0 graph", g.Packages)
+	}
+	if hasNote(g, "merged") || g.Packages.MergedNote != "" {
+		t.Errorf("Notes = %q, MergedNote = %q, want no merged-graph note", g.Notes, g.Packages.MergedNote)
+	}
+}
+
+// hasNote reports whether one of g.Notes contains every part.
+func hasNote(g *Graph, parts ...string) bool {
+	for _, n := range g.Notes {
+		all := true
+		for _, p := range parts {
+			all = all && strings.Contains(n, p)
+		}
+		if all {
+			return true
+		}
+	}
+	return false
+}
+
+func TestMergedGraphNote(t *testing.T) {
+	merged := &PackageGraph{Platform: "linux/amd64"}
+	for _, tt := range []struct {
+		name   string
+		pg     *PackageGraph
+		cgo    string
+		envErr error
+		want   []string // parts of the note; nil for no note
+	}{
+		{"no graph", nil, "", errors.New("x"), nil},
+		{"one listing", &PackageGraph{Platform: "linux/amd64", CgoEnabled: "0"}, "0", nil, nil},
+		{"go env failed", merged, "", errors.New("go env: exit status 1"), []string{"linux/amd64", "could not be read", "exit status 1"}},
+		{"unknown value", merged, "", nil, []string{"linux/amd64", `CGO_ENABLED=""`}},
+		{"listing unusable", merged, "1", nil, []string{"linux/amd64", "CGO_ENABLED=1 listing failed or listed no package"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mergedGraphNote(tt.pg, tt.cgo, tt.envErr)
+			if tt.want == nil {
+				if got != "" {
+					t.Errorf("note = %q, want none", got)
+				}
+				return
+			}
+			for _, part := range append(tt.want, "merged", "a file the scan did not compile") {
+				if !strings.Contains(got, part) {
+					t.Errorf("note = %q, want it to contain %q", got, part)
+				}
+			}
+		})
+	}
+}
+
+// TestResolvePackageGraphGoEnvNotListedTarget checks that a target go env resolves outside the listed ones keeps no
+// graph: no chain rather than another platform's.
+func TestResolvePackageGraphGoEnvNotListedTarget(t *testing.T) {
+	hostTarget(t)
+	stubGoEnvTarget(t, func() (goTarget, error) { return goTarget{platform: "freebsd/amd64", cgo: "0"}, nil })
+	fx, stubs, extra := cgoFixture()
+	if g := resolveImports(t, fx, stubs, extra, false); g.Packages != nil {
+		t.Errorf("Graph.Packages = %+v for an unlisted target, want nil", g.Packages)
+	}
+}
+
+// TestResolvePackageGraphFollowsGoEnvPlatform checks that the chain graph is the listing of the platform the go
+// command resolves, here from a `go env -w` setting (the GOENV file) with no GOOS in the environment, and not the
+// platform of the running binary. govulncheck loads the packages through the go command, so it scans that platform.
+func TestResolvePackageGraphFollowsGoEnvPlatform(t *testing.T) {
+	host := hostTarget(t)
+	other := "windows"
+	if runtime.GOOS == "windows" {
+		other = "linux"
+	}
+	const vuln = "example.com/b/vuln"
+	fx, stubs, extra := cgoFixture()
+	// internal/plat imports the vulnerable package only on the other GOOS.
+	fx.files["cmd/x/main.go"] = "package main\n\n" + imp("example.com/a", "example.com/main/internal/cg", "example.com/main/internal/plat") + "\nfunc main() {}\n"
+	fx.files["internal/plat/plat.go"] = "package plat\n"
+	fx.files["internal/plat/plat_"+other+".go"] = "package plat\n\n" + imp(vuln)
+
+	mainDir := writeFixture(t, fx, stubs) // sets GOENV=off; the GOENV file below replaces it
+	for path, content := range extra {
+		write(t, filepath.Join(filepath.Dir(mainDir), path), content)
+	}
+	goenv := filepath.Join(t.TempDir(), "goenv")
+	write(t, goenv, "GOOS="+other+"\nCGO_ENABLED=0\n")
+	t.Setenv("GOENV", goenv)
+	// A non-empty variable in the environment overrides the GOENV file; an empty one falls through to it. GOOS and
+	// CGO_ENABLED (often exported for go test -race) are cleared so that the file's values apply; GOARCH stays as
+	// hostTarget set it, so the platform is the other GOOS on the test binary's architecture.
+	t.Setenv("GOOS", "")
+	t.Setenv("CGO_ENABLED", "")
+
+	g, _, err := Resolve(context.Background(), filepath.Join(mainDir, "go.mod"), false)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	wantPlatform := other + "/" + strings.SplitN(host, "/", 2)[1]
+	if g.Packages == nil || g.Packages.Platform != wantPlatform || g.Packages.CgoEnabled != "0" {
+		t.Fatalf("Graph.Packages = %+v, want the CGO_ENABLED=0 graph of %s", g.Packages, wantPlatform)
+	}
+	want := []string{"example.com/main/internal/plat", vuln}
+	if got := g.Packages.ShortestImportPath([]string{vuln}); !slices.Equal(got, want) {
+		t.Errorf("ShortestImportPath = %v, want %v (through the %s-only file)", got, want, other)
+	}
+}
+
+func TestReadGoEnvTarget(t *testing.T) {
+	setGoEnv(t)
+	t.Setenv("GOOS", "linux")
+	t.Setenv("GOARCH", "arm64")
+	dir := t.TempDir()
+	for _, cgo := range []string{"0", "1"} {
+		t.Setenv("CGO_ENABLED", cgo)
+		got, err := readGoEnvTarget(context.Background(), dir)
+		if err != nil || got != (goTarget{platform: "linux/arm64", cgo: cgo}) {
+			t.Errorf("readGoEnvTarget with CGO_ENABLED=%s = %+v, %v", cgo, got, err)
+		}
+	}
+	if _, err := readGoEnvTarget(context.Background(), filepath.Join(dir, "missing")); err == nil {
+		t.Error("readGoEnvTarget in a missing directory returned no error")
 	}
 }
 
