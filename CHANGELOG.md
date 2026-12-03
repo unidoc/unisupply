@@ -9,6 +9,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [0.10.0] - 2026-12-03
 
+Grading and robustness release. The grade follows Grading v2.1 (rules version 3): a row counts per upgrade, a fix under
+14 days old does not count yet, a fix 60 days old or more adds 5, and `grade.next_step` names the upgrade that would
+improve the letter most. Because of the 14-day and 60-day rules, a letter can now change on a date with no advisory
+change. govulncheck runs in a child process, so a cancelled scan no longer takes the host process down, and a killed or
+out-of-memory child is a retryable failure. Findings say whether their call path was checked, name the import chain of
+an imported finding, and say when the called-symbols list was cut. The advisory lookups can be made at grade time
+instead of analysis time. GitHub rate limits are named correctly. Building from source, or a module that requires
+unisupply v0.10.0, now needs Go 1.26.11 or newer (see Security Patches), and a program that scans through the library
+must call `scanner.RunVulnChildIfRequested()` first thing in `main` (see Bug Fixes).
+
 ### New Features
 
 #### Each finding says whether its call path was checked
