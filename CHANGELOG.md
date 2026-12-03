@@ -7,6 +7,18 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 <!-- Add new entries here as they land on `development`. -->
 
+## [0.10.0] - 2026-12-03
+
+Grading and robustness release. The grade follows Grading v2.1 (rules version 3): a row counts per upgrade, a fix under
+14 days old does not count yet, a fix 60 days old or more adds 5, and `grade.next_step` names the upgrade that would
+improve the letter most. Because of the 14-day and 60-day rules, a letter can now change on a date with no advisory
+change. govulncheck runs in a child process, so a cancelled scan no longer takes the host process down, and a killed or
+out-of-memory child is a retryable failure. Findings say whether their call path was checked, name the import chain of
+an imported finding, and say when the called-symbols list was cut. The advisory lookups can be made at grade time
+instead of analysis time. GitHub rate limits are named correctly. Building from source, or a module that requires
+unisupply v0.10.0, now needs Go 1.26.11 or newer (see Security Patches), and a program that scans through the library
+must call `scanner.RunVulnChildIfRequested()` first thing in `main` (see Bug Fixes).
+
 ### New Features
 
 #### Each finding says whether its call path was checked
@@ -133,6 +145,15 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   through UniPDF. `gopkg.in/yaml.v3` is no longer compiled in: it stays in the module graph through logrus and unichart,
   so unisupply's own grade moves from B (archived dependency, 20) to A (archived, not compiled in, 10). Its NOTICE text is
   removed from `NOTICE` (#192).
+- Upgraded `github.com/spf13/pflag` `v1.0.10` → `v1.1.0`, `golang.org/x/sys` `v0.49.0` → `v0.50.0`, `golang.org/x/mod`
+  `v0.42.0` → `v0.43.0` and `golang.org/x/term` `v0.47.0` → `v0.48.0` (direct). None of these upgrades clears an
+  advisory: the weekly scan of v0.9.0 reports only GO-2026-5932, in `golang.org/x/crypto` (#183, #185).
+
+#### Documentation
+
+- **The repository's `SECURITY.md` is removed.** Vulnerability reporting and supported versions are now covered by the
+  UniDoc organization's [security policy](https://github.com/unidoc/.github/blob/master/SECURITY.md), which the README
+  links to. The test that checked the README against `SECURITY.md` is removed with it (#170).
 
 #### Behaviour changes for existing callers
 
@@ -1590,7 +1611,8 @@ First public release, production-ready for supply chain enforcement in CI/CD pip
 - All GitHub API calls use `GITHUB_TOKEN` when present to prevent
   unauthenticated rate-limit abuse.
 
-[Unreleased]: https://github.com/unidoc/unisupply/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/unidoc/unisupply/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/unidoc/unisupply/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/unidoc/unisupply/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/unidoc/unisupply/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/unidoc/unisupply/compare/v0.6.0...v0.7.0
