@@ -201,10 +201,18 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # GitHub runs `run:` with `bash -e`, so a failing `go test` would end the
+      # step before `cat` and the log would show only the exit code. Capture the
+      # status, always print the output, then exit with the status. The file
+      # stays for the per-package table in the next step.
       - name: Run tests with coverage
         run: |
+          set +e
           go test -covermode=atomic -coverprofile=coverage.out ./pkg/... > /tmp/go-test-out.txt 2>&1
+          status=$?
+          set -e
           cat /tmp/go-test-out.txt
+          exit "$status"
 
       - name: Compute coverage summary
         id: cov
