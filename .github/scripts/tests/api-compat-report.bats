@@ -9,6 +9,13 @@
 #   - a failed run: an unknown base version (exit 1);
 #   - two packages with incompatible changes, shaped like the v0.8.0 to v0.9.0
 #     report (incompatible and compatible sections mixed).
+# The cases for a v1 base, diagnostics, load errors and a non-zero exit with no
+# incompatible changes take their reports from gorelease's own testdata at the
+# same version (basic/v1_incompatible_suggest, tidy/no_sum,
+# fix/incompatible_other_suggest, alreadyexists/alreadyexists_suggest_minor);
+# gorelease exits 1 for each. "diagnostics with incompatible changes" and
+# "non-zero exit not explained by incompatible changes" combine sections from
+# those reports.
 
 SCRIPT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/api-compat-report.sh"
 
@@ -77,6 +84,137 @@ EOF
   [[ "$listing" != *"pkg/grade"* ]]
   [[ "$listing" != *"Options.CalledPass: added"* ]]
   [[ "$listing" != *"Checks.VulnScanCode"* ]]
+}
+
+@test "the heading says the list covers every change since the base" {
+  cat > "$OUT" <<'EOF'
+# summary
+Suggested version: v0.11.0
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 0 v0.10.0
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Changes since `v0.10.0`, including those already merged, not only this pull request'"'"'s.'* ]]
+}
+
+@test "v1 base: incompatible changes with exit 1 are listed, exit 1" {
+  cat > "$OUT" <<'EOF'
+# example.com/basic/a
+## incompatible changes
+A2: removed
+
+# example.com/basic/b
+## incompatible changes
+package removed
+
+# summary
+Cannot suggest a release version.
+Incompatible changes were detected.
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v1.1.1
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"**2 incompatible change(s)** to the exported API:"* ]]
+  listing="${output%%<details>*}"
+  [[ "$listing" == *'`example.com/basic/a`'* ]]
+  [[ "$listing" == *"A2: removed"* ]]
+  [[ "$listing" == *'`example.com/basic/b`'* ]]
+  [[ "$listing" == *"package removed"* ]]
+  [[ "$output" != *"did not compare"* ]]
+  [[ "$output" != *"not usable"* ]]
+}
+
+@test "diagnostics: exit 2, says the comparison ran" {
+  cat > "$OUT" <<'EOF'
+# diagnostics
+go.sum: one or more sums are missing. Run 'go mod tidy' to add missing sums.
+
+# summary
+Suggested version: v0.1.0
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v0.0.1
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"gorelease compared the API but reported problems with the module"* ]]
+  [[ "$output" == *"one or more sums are missing"* ]]
+  [[ "$output" != *"Nothing was checked"* ]]
+  [[ "$output" != *"incompatible change(s)"* ]]
+}
+
+@test "diagnostics with incompatible changes: exit 2, the changes are still listed" {
+  cat > "$OUT" <<'EOF'
+# github.com/unidoc/unisupply/pkg/scanner
+## incompatible changes
+TakeoverCandidates: removed
+
+# diagnostics
+go.sum: one or more sums are missing. Run 'go mod tidy' to add missing sums.
+
+# summary
+Suggested version: v0.11.0
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v0.10.0
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"reported problems with the module"* ]]
+  listing="${output%%<details>*}"
+  [[ "$listing" == *"**1 incompatible change(s)**"* ]]
+  [[ "$listing" == *"TakeoverCandidates: removed"* ]]
+}
+
+@test "packages that could not be loaded: exit 2 even with incompatible changes" {
+  cat > "$OUT" <<'EOF'
+# example.com/fix/bad
+## errors in base version:
+bad/bad.go:3:15: undefined: NOTYPE
+
+## incompatible changes
+Broken: changed from func() invalid type to func() int
+
+# example.com/fix/good
+## incompatible changes
+Good: changed from func() int to func() string
+
+# summary
+Cannot suggest a release version.
+Errors were found.
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v1.0.0
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"could not load some packages, so the comparison is incomplete"* ]]
+  listing="${output%%<details>*}"
+  [[ "$listing" == *"**2 incompatible change(s)**"* ]]
+  [[ "$listing" == *"Good: changed from func() int to func() string"* ]]
+  [[ "$output" != *"Nothing was checked"* ]]
+}
+
+@test "non-zero exit with a summary and no incompatible changes: exit 2, names the exit code" {
+  cat > "$OUT" <<'EOF'
+# example.com/basic/a
+## compatible changes
+B: added
+
+# summary
+Cannot suggest a release version.
+Can only suggest a release version when compared against the most recent version of this major: v0.1.2.
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v0.0.1
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"gorelease compared the API but exited with code 1"* ]]
+  [[ "$output" == *"most recent version of this major"* ]]
+  [[ "$output" != *"Nothing was checked"* ]]
+}
+
+@test "non-zero exit not explained by incompatible changes: exit 2, changes still listed" {
+  cat > "$OUT" <<'EOF'
+# example.com/basic/a
+## incompatible changes
+A2: removed
+
+# summary
+Cannot suggest a release version.
+Can only suggest a release version when compared against the most recent version of this major: v0.1.2.
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v0.0.1
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"exited with code 1"* ]]
+  [[ "${output%%<details>*}" == *"A2: removed"* ]]
 }
 
 @test "gorelease failed: exit 2, never reported as clean" {

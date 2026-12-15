@@ -92,13 +92,16 @@ jobs:
         run: bats .github/scripts/tests/api-compat-report.bats
 
   # Compares the exported Go API with the latest release, using gorelease.
-  # Before v1.0.0 a minor release may break the API, so incompatible changes
-  # are only reported: a warning plus the list in the job summary. A comparison
-  # that could not run (gorelease failed, no release tag) is a red job, so a
-  # silent non-run is never mistaken for a clean API. The job is not in
-  # "CI passed"'s needs, so it never blocks a merge. The v1.0.0 release PR sets FAIL_ON_INCOMPATIBLE to 'true'
-  # and adds this job to "CI passed"'s needs; from then on an incompatible
-  # change fails the job and blocks the merge.
+  # The list covers every change since that release, including changes
+  # already merged, not only this pull request's. Before v1.0.0 a minor
+  # release may break the API, so incompatible changes are only reported: a
+  # warning plus the list in the job summary. A comparison that could not run
+  # or is not usable (gorelease failed, no release tag, packages that could
+  # not be loaded, diagnostics) is a red job, so a silent non-run is never
+  # mistaken for a clean API. The job is not in "CI passed"'s needs, so it
+  # never blocks a merge. The v1.0.0 release PR sets FAIL_ON_INCOMPATIBLE to
+  # 'true' and adds this job to "CI passed"'s needs; from then on an
+  # incompatible change fails the job and blocks the merge.
   api-compat:
     name: API Compatibility
     runs-on: ubuntu-latest
@@ -136,8 +139,11 @@ jobs:
           echo "Comparing against $base"
           echo "tag=$base" >> "$GITHUB_OUTPUT"
 
-      # gorelease exits 0 even when it reports incompatible changes (it only
-      # suggests the next version), so the verdict comes from its report.
+      # gorelease's exit code is not the verdict: against a v0 base it exits 0
+      # even when it reports incompatible changes, and it exits 1 for a
+      # complete comparison too (incompatible changes against a v1 base,
+      # diagnostics). So the verdict comes from its report; see
+      # api-compat-report.sh.
       - name: Compare the exported API with the latest release
         env:
           BASE: ${{ steps.base.outputs.tag }}
@@ -159,8 +165,9 @@ jobs:
               echo "::warning::$msg"
               ;;
             *)
-              # Fails in both modes: nothing was compared.
-              echo "::error::gorelease did not compare the API against $BASE (exit code $rc); see the job summary."
+              # Fails in both modes: nothing was compared, or the comparison
+              # is not usable as it stands.
+              echo "::error::No usable API comparison against $BASE (gorelease exit code $rc); see the job summary."
               exit 1
               ;;
           esac

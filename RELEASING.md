@@ -83,8 +83,9 @@ Wait for all CI checks to go green:
 - `version-check` — confirms `internal/version.Version` matches the tag
 - `coverage` — enforces minimum test coverage
 - `API Compatibility` — compares the exported Go API with the previous release (gorelease). Before v1.0.0 it fails
-  only when the comparison could not run; incompatible changes are a warning, so read its job summary: every
-  incompatible change it lists must have a breaking-change note in the CHANGELOG
+  only when the comparison could not run or is not usable (packages that could not be loaded, gorelease diagnostics);
+  incompatible changes are a warning, so read its job summary: every incompatible change it lists must have a
+  breaking-change note in the CHANGELOG
 
 Obtain at least one approval from a maintainer listed in `CODEOWNERS`.
 

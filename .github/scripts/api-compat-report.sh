@@ -3,28 +3,42 @@
 # Turn gorelease's output into a markdown report and a verdict, for the
 # API Compatibility job.
 #
-# gorelease (golang.org/x/exp/cmd/gorelease), run without -version, exits 0
-# whether or not it finds incompatible changes: it only suggests the next
-# version. It exits non-zero when it could not compare at all (for example,
-# the base version could not be downloaded). So the exit code alone cannot
-# tell a clean API from a broken one; this script reads the report's
-# "## incompatible changes" sections.
+# gorelease (golang.org/x/exp/cmd/gorelease), run with -base and without
+# -version, writes a report and suggests the next version. Its exit code does
+# not give the verdict this job needs:
+#   - against a v0 base it exits 0 whether or not it finds incompatible
+#     changes;
+#   - against a v1 or later base, incompatible changes make it exit 1 with a
+#     complete report ("Cannot suggest a release version." / "Incompatible
+#     changes were detected.");
+#   - it also exits 1, with a complete comparison, when it prints a
+#     "# diagnostics" section (for example a retracted requirement or missing
+#     go.sum sums), and when it could not load some packages;
+#   - it exits non-zero without a report when it could not compare at all
+#     (for example, the base version could not be downloaded).
+# So this script reads the report first and uses the exit code last.
 #
 # gorelease's report is a list of packages, each a "# <import path>" header
-# followed by "## incompatible changes" and/or "## compatible changes"
-# sections, and ends with a "# summary" section.
+# followed by "## errors in base version:", "## errors in release version:",
+# "## incompatible changes" and/or "## compatible changes" sections, then an
+# optional "# diagnostics" section, and ends with a "# summary" section.
 #
 # Usage:
 #   api-compat-report.sh <gorelease-output> <gorelease-exit-code> <base-tag>
 #
 # Writes markdown to stdout. Exits:
 #   0  no incompatible changes
-#   1  incompatible changes found (listed per package)
-#   2  usage error, or gorelease failed or wrote no report (nothing was
-#      compared, which is never reported as clean)
+#   1  incompatible changes found (listed per package), and nothing else
+#      wrong
+#   2  usage error; gorelease wrote no report (nothing was compared, which is
+#      never reported as clean); or the report is not usable as it stands:
+#      some packages could not be loaded, gorelease printed diagnostics, or
+#      it exited non-zero for a reason other than incompatible changes. The
+#      incompatible changes it did find are still listed.
 #
-# The report goes inside a "~~~~" fence: package paths and identifiers cannot
-# contain a tilde, so no line of it can close the fence.
+# The report goes inside a "~~~~" fence. gorelease's messages can contain
+# tildes (type sets such as interface{~int}), but a fence is closed only by a
+# line made entirely of tildes, at least four, and gorelease never prints one.
 
 set -euo pipefail
 
@@ -59,11 +73,14 @@ full_report() {
   echo "</details>"
 }
 
-if [[ "$rc" -ne 0 ]] || ! grep -qx '# summary' "$out"; then
+if ! grep -qx '# summary' "$out"; then
   echo "**gorelease did not compare the API** (exit code ${rc}). Nothing was checked; this is not a pass."
   full_report
   exit 2
 fi
+
+echo "Changes since \`${base}\`, including those already merged, not only this pull request's."
+echo
 
 # The incompatible lines, prefixed by their package: "<package>\t<line>".
 incompatible="$(awk '
@@ -72,18 +89,49 @@ incompatible="$(awk '
   section == "incompatible changes" && NF { printf "%s\t%s\n", pkg, $0 }
 ' "$out")"
 
+# The lines of the "# summary" section.
+summary="$(awk '
+  /^# / { in_summary = ($0 == "# summary"); next }
+  in_summary { print }
+' "$out")"
+
+# Why the report is not usable as it stands, if it is not.
+problem=""
+if grep -qxE '## errors in (base|release) version:' "$out"; then
+  problem="gorelease could not load some packages, so the comparison is incomplete: see the \"## errors in\" sections below."
+elif grep -qx '# diagnostics' "$out"; then
+  problem="gorelease compared the API but reported problems with the module: see \"# diagnostics\" below."
+elif [[ "$rc" -ne 0 ]] && ! { [[ -n "$incompatible" ]] && grep -qx 'Incompatible changes were detected.' <<<"$summary"; }; then
+  problem="gorelease compared the API but exited with code ${rc}: see \"# summary\" below."
+fi
+
+list_incompatible() {
+  local count
+  count="$(printf '%s\n' "$incompatible" | wc -l | tr -d ' ')"
+  echo "**${count} incompatible change(s)** to the exported API:"
+  printf '%s\n' "$incompatible" | awk -F '\t' '
+    $1 != pkg { if (pkg != "") print "~~~~"; pkg = $1; printf "\n`%s`\n\n~~~~\n", pkg }
+    { print $2 }
+    END { if (pkg != "") print "~~~~" }
+  '
+}
+
+if [[ -n "$problem" ]]; then
+  echo "**The API comparison is not usable as it stands** (exit code ${rc}). ${problem}"
+  if [[ -n "$incompatible" ]]; then
+    echo
+    list_incompatible
+  fi
+  full_report
+  exit 2
+fi
+
 if [[ -z "$incompatible" ]]; then
   echo "No incompatible changes to the exported API."
   full_report
   exit 0
 fi
 
-count="$(printf '%s\n' "$incompatible" | wc -l | tr -d ' ')"
-echo "**${count} incompatible change(s)** to the exported API:"
-printf '%s\n' "$incompatible" | awk -F '\t' '
-  $1 != pkg { if (pkg != "") print "~~~~"; pkg = $1; printf "\n`%s`\n\n~~~~\n", pkg }
-  { print $2 }
-  END { if (pkg != "") print "~~~~" }
-'
+list_incompatible
 full_report
 exit 1
