@@ -9,13 +9,17 @@
 #   - a failed run: an unknown base version (exit 1);
 #   - two packages with incompatible changes, shaped like the v0.8.0 to v0.9.0
 #     report (incompatible and compatible sections mixed).
-# The cases for a v1 base, diagnostics, load errors and a non-zero exit with no
-# incompatible changes take their reports from gorelease's own testdata at the
-# same version (basic/v1_incompatible_suggest, tidy/no_sum,
-# fix/incompatible_other_suggest, alreadyexists/alreadyexists_suggest_minor);
-# gorelease exits 1 for each. "diagnostics with incompatible changes" and
-# "non-zero exit not explained by incompatible changes" combine sections from
-# those reports.
+# The cases for a v1 base, diagnostics, load errors, a base that is not the
+# newest version and a non-zero exit not explained by either take their
+# reports from gorelease's own testdata at the same version
+# (basic/v1_incompatible_suggest, tidy/no_sum, fix/incompatible_other_suggest,
+# alreadyexists/alreadyexists_suggest_minor, cycle/cycle_suggest_error);
+# gorelease exits 1 for each. "diagnostics with incompatible changes", "base
+# not the newest version, with incompatible changes" and "non-zero exit not
+# explained by incompatible changes" combine sections from those reports.
+# "base not the newest version, older in the proxy's list" is hand-written:
+# alreadyexists_suggest_minor's summary with the versions of the case where
+# the proxy's list does not include a new tag yet.
 
 SCRIPT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/api-compat-report.sh"
 
@@ -184,7 +188,7 @@ EOF
   [[ "$output" != *"Nothing was checked"* ]]
 }
 
-@test "non-zero exit with a summary and no incompatible changes: exit 2, names the exit code" {
+@test "base not the newest version: exit 0, the comparison is complete" {
   cat > "$OUT" <<'EOF'
 # example.com/basic/a
 ## compatible changes
@@ -195,9 +199,50 @@ Cannot suggest a release version.
 Can only suggest a release version when compared against the most recent version of this major: v0.1.2.
 EOF
   run --separate-stderr bash "$SCRIPT" "$OUT" 1 v0.0.1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'newest version the module proxy lists for this major version is `v0.1.2`, not `v0.0.1`'* ]]
+  [[ "$output" == *"No incompatible changes to the exported API."* ]]
+  [[ "$output" != *"not usable"* ]]
+}
+
+@test "base not the newest version, with incompatible changes: exit 1, changes listed" {
+  cat > "$OUT" <<'EOF'
+# example.com/basic/a
+## incompatible changes
+A2: removed
+
+# summary
+Cannot suggest a release version.
+Can only suggest a release version when compared against the most recent version of this major: v0.1.2.
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v0.0.1
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"**1 incompatible change(s)** to the exported API:"* ]]
+  [[ "${output%%<details>*}" == *"A2: removed"* ]]
+  [[ "$output" != *"not usable"* ]]
+}
+
+@test "base not the newest version, older in the proxy's list: names it, exit 0" {
+  cat > "$OUT" <<'EOF'
+# summary
+Cannot suggest a release version.
+Can only suggest a release version when compared against the most recent version of this major: v0.10.0.
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v0.11.0
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'is `v0.10.0`, not `v0.11.0`'* ]]
+}
+
+@test "non-zero exit with a summary and no incompatible changes: exit 2, names the exit code" {
+  cat > "$OUT" <<'EOF'
+# summary
+Cannot suggest a release version.
+Module indirectly depends on a higher version of itself (v1.5.0) than the base version (v1.0.0).
+EOF
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v1.0.0
   [ "$status" -eq 2 ]
   [[ "$output" == *"gorelease compared the API but exited with code 1"* ]]
-  [[ "$output" == *"most recent version of this major"* ]]
+  [[ "$output" == *"indirectly depends on a higher version of itself"* ]]
   [[ "$output" != *"Nothing was checked"* ]]
 }
 
@@ -209,9 +254,9 @@ A2: removed
 
 # summary
 Cannot suggest a release version.
-Can only suggest a release version when compared against the most recent version of this major: v0.1.2.
+Module indirectly depends on a higher version of itself (v1.5.0) than the base version (v1.0.0).
 EOF
-  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v0.0.1
+  run --separate-stderr bash "$SCRIPT" "$OUT" 1 v1.0.0
   [ "$status" -eq 2 ]
   [[ "$output" == *"exited with code 1"* ]]
   [[ "${output%%<details>*}" == *"A2: removed"* ]]

@@ -14,6 +14,12 @@
 #   - it also exits 1, with a complete comparison, when it prints a
 #     "# diagnostics" section (for example a retracted requirement or missing
 #     go.sum sums), and when it could not load some packages;
+#   - it exits 1, with a complete comparison, when the base is not the newest
+#     version the module proxy lists for its major version ("Can only suggest
+#     a release version when compared against the most recent version of this
+#     major"): just after a release, before the proxy's list includes the new
+#     tag, or when a newer pre-release is tagged. That message is only about
+#     the suggested version, so it does not change the verdict;
 #   - it exits non-zero without a report when it could not compare at all
 #     (for example, the base version could not be downloaded).
 # So this script reads the report first and uses the exit code last.
@@ -33,8 +39,9 @@
 #   2  usage error; gorelease wrote no report (nothing was compared, which is
 #      never reported as clean); or the report is not usable as it stands:
 #      some packages could not be loaded, gorelease printed diagnostics, or
-#      it exited non-zero for a reason other than incompatible changes. The
-#      incompatible changes it did find are still listed.
+#      it exited non-zero for a reason other than incompatible changes or a
+#      base that is not the newest version. The incompatible changes it did
+#      find are still listed.
 #
 # The report goes inside a "~~~~" fence. gorelease's messages can contain
 # tildes (type sets such as interface{~int}), but a fence is closed only by a
@@ -95,14 +102,31 @@ summary="$(awk '
   in_summary { print }
 ' "$out")"
 
+# Set when gorelease did not suggest a version only because the base is not
+# the newest version the module proxy lists for its major version (older
+# when the proxy's list lags a new tag, newer when a pre-release is tagged).
+# The comparison is complete; the line names that newest version. gorelease
+# prints one reason under "Cannot suggest a release version.", so its other
+# reasons (a different module path, errors, a dependency on a higher version
+# of itself) still make a non-zero exit a problem.
+not_newest="$(grep -m 1 '^Can only suggest a release version when compared against the most recent version of this major: ' <<<"$summary" || true)"
+
 # Why the report is not usable as it stands, if it is not.
 problem=""
 if grep -qxE '## errors in (base|release) version:' "$out"; then
   problem="gorelease could not load some packages, so the comparison is incomplete: see the \"## errors in\" sections below."
 elif grep -qx '# diagnostics' "$out"; then
   problem="gorelease compared the API but reported problems with the module: see \"# diagnostics\" below."
-elif [[ "$rc" -ne 0 ]] && ! { [[ -n "$incompatible" ]] && grep -qx 'Incompatible changes were detected.' <<<"$summary"; }; then
+elif [[ "$rc" -ne 0 ]] && [[ -z "$not_newest" ]] \
+  && ! { [[ -n "$incompatible" ]] && grep -qx 'Incompatible changes were detected.' <<<"$summary"; }; then
   problem="gorelease compared the API but exited with code ${rc}: see \"# summary\" below."
+fi
+
+if [[ -z "$problem" && -n "$not_newest" ]]; then
+  newest="${not_newest##*: }"
+  newest="${newest%.}"
+  echo "gorelease suggested no version, because the newest version the module proxy lists for this major version is \`${newest}\`, not \`${base}\`. The comparison against \`${base}\` is complete."
+  echo
 fi
 
 list_incompatible() {
