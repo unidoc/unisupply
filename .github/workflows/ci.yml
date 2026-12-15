@@ -284,18 +284,15 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # GitHub runs `run:` with `bash -e`, so a failing `go test` would end the
-      # step before `cat` and the log would show only the exit code. Capture the
-      # status, always print the output, then exit with the status. The file
-      # stays for the per-package table in the next step.
+      # `tee` streams the output to the log while the tests run, so a failing,
+      # hanging or cancelled step still shows what ran, and keeps a copy for the
+      # per-package table in the next step. GitHub runs `run:` with `bash -e`,
+      # without pipefail: `pipefail` makes the pipeline fail with go test's
+      # status, which tee's own status would otherwise hide.
       - name: Run tests with coverage
         run: |
-          set +e
-          go test -covermode=atomic -coverprofile=coverage.out ./pkg/... > /tmp/go-test-out.txt 2>&1
-          status=$?
-          set -e
-          cat /tmp/go-test-out.txt
-          exit "$status"
+          set -o pipefail
+          go test -covermode=atomic -coverprofile=coverage.out ./pkg/... 2>&1 | tee /tmp/go-test-out.txt
 
       - name: Compute coverage summary
         id: cov
