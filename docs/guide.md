@@ -280,13 +280,14 @@ that looks at Pending. A pass with `allow_pending` is never silent: it prints th
 
 ### Why a token matters for a gate
 
-Archived flags come from the GitHub API. Without a token, a project with more than a few GitHub-hosted modules can
-end up with archived flags that could not be read. The scan still gives a letter, and then:
+Archived flags come from the GitHub API. Without a token GitHub allows 60 requests an hour, so a project with more than
+a few GitHub-hosted modules can end up with archived flags that could not be read. The scan still gives a letter, and
+then:
 
-* the unread modules are listed in `grade.archived_unread`, only when the flag could change the letter (an A that one
-  archived dependency would make a B);
-* `max_grade: "A"` fails while that list is not empty; a looser maximum passes with a warning that says to set
-  `GITHUB_TOKEN`.
+* the unread modules are listed in `grade.archived_unread`, only when the flag could change the letter (in practice an
+  A that one archived dependency would make a B);
+* a `max_grade` equal to the letter fails while that list is not empty, because one band worse would fail; a looser
+  maximum passes with a warning that says to set `GITHUB_TOKEN`.
 
 See [Pending](grading.md#pending) for the rule. Two flags make the token a requirement:
 
@@ -332,8 +333,7 @@ unisupply:
 The job fails on a non-zero exit code, and `when: always` uploads the JSON when it does. Add `GITHUB_TOKEN` as a masked
 CI/CD variable. The `go install` needs Go 1.26.11 or newer, as in section 1. The official `golang` images set `GOTOOLCHAIN=local`
 (the `golang:1.26` Dockerfile in `docker-library/golang`, at Go 1.26.12 when this guide was written), so the image's own
-Go must be new enough: pull a fresh image, or add `GOTOOLCHAIN: auto` under `variables` to let `go` download one. This
-YAML was not run on GitLab.
+Go must be new enough: pull a fresh image, or add `GOTOOLCHAIN: auto` under `variables` to let `go` download one.
 
 ### Plain shell
 
