@@ -313,7 +313,7 @@ unisupply v0.10.0.
 | Triggers | Pull requests that change `go.mod`, `go.sum` or the workflow file; pushes to the default branch; a weekly schedule, because letters move on day 14 and day 60 after a fix with no code change; a manual run. |
 | Checkout, Set up Go | `go-version-file: go.mod` puts your Go on `PATH`. unisupply runs `go mod graph` and `go list` on your module. |
 | Install unisupply | Downloads the release archive for the runner's architecture (`linux` amd64 or arm64), checks it against `SHA256SUMS`, runs `gh release verify-asset`, and adds it to `PATH`. A missing `SHA256SUMS` entry fails the step. |
-| Cache | Keeps `~/.cache/unisupply` (maintainer and advisory data) under a key that changes every day. It saves GitHub API calls. |
+| Cache | Restores `~/.cache/unisupply` (maintainer and advisory data) at the start, under a key that changes every day, and saves it again before the gate (a hit on today's key is not saved again). A failing gate still keeps the data. It saves GitHub API calls. |
 | Scan | Writes the JSON report and a CycloneDX SBOM, evaluates the policy, and saves the exit code. The step always succeeds, so the steps after it run. The token is passed only in the environment. |
 | Text report | A second scan on the warm cache, for people to read. It is uploaded and never gates. v0.10.0 cannot write the text and the JSON report from one scan. |
 | Job summary | Renders the letter (or Pending and its reason), the deciding row, the next step and the rows worse than A (at most 20) from the JSON with `jq`. Scan-derived text is escaped, and the summary is cut below the 1 MiB limit. |
@@ -356,6 +356,9 @@ Scan exit code: 2. The JSON report, the SBOM and the text report are in the job 
 
 ### Cautions
 
+* **Do not make the workflow a required status check as it is.** The `pull_request` `paths:` filter means it does not
+  run on other pull requests, and a required check that never runs leaves those pull requests waiting. Drop the filter
+  if you want it required.
 * **The workflow token is limited per repository.** A large module tree, or many jobs that share one repository, can use
   the GitHub API allowance up. The daily cache helps. For large trees, store a token from a GitHub App or a personal
   access token as a repository secret, and pass it as `GITHUB_TOKEN` in the Scan and Text report steps.

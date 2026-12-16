@@ -99,8 +99,11 @@ jobs:
         id: day
         run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache unisupply data
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      # Restore here and save in the Save step below: the save that
+      # actions/cache runs after the job only runs when the job succeeds.
+      - name: Restore unisupply data
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.cache/unisupply
           key: unisupply-${{ runner.os }}-${{ steps.day.outputs.day }}
@@ -201,9 +204,19 @@ jobs:
           fi
           cat "$out" >> "$GITHUB_STEP_SUMMARY"
 
+      # Saved even when the gate fails later. A hit on today's key is not saved
+      # again: cache keys are immutable.
+      - name: Save unisupply data
+        if: always() && steps.install.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/unisupply
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
       # The artifact name must be unique within the run. `strategy.job-index`
       # is documented only for matrix jobs, so the job id and the attempt
-      # number are used instead.
+      # number are used instead. If you add a matrix, add the matrix values to
+      # the name.
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
