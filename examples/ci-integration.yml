@@ -165,11 +165,20 @@ jobs:
             | ($g.letter // "") as $letter
             | (($g.rows // []) + [($g.tree_rows // [])[] | {module: ("whole-tree rule " + .rule), version: "", letter, estimated, score, reason}]
                | map(select((.letter // "") != "" and .letter != "A")) | sort_by(-.score)) as $worse
+            | ($g.pending != null) as $pend
+            | (.scan_status.status // "") as $status
             | [
                 (if $letter != "" then "## unisupply grade: \($letter | esc)\(if $g.estimated then "*" else "" end)"
-                 else "## unisupply grade: Pending" end),
+                 elif $pend then "## unisupply grade: Pending"
+                 else "## unisupply: no grade" end),
                 "",
-                (if $letter == "" then
+                (if $letter == "" and ($pend | not) then
+                   (if $status == "failed" then "The scan failed: \((.scan_status.detail // .scan_status.reason // "no reason given") | esc)"
+                    elif $status == "interrupted" then "The scan was interrupted: \((.scan_status.detail // .scan_status.reason // "no reason given") | esc)"
+                    else "No grade was produced." end),
+                   ""
+                 else empty end),
+                (if $letter == "" and $pend then
                    "No letter: a check the grade needs did not run.",
                    "",
                    "* Check: \($g.pending.check // "unknown" | code)",
@@ -183,7 +192,7 @@ jobs:
                    + (if $g.next_step.letter_after then ", the letter would be \($g.next_step.letter_after | esc)" else "" end),
                    ""
                  else empty end),
-                (if (.scan_status.status // "complete") != "complete" then
+                (if (.scan_status.status // "complete") != "complete" and ($letter != "" or $pend) then
                    "Scan status: \(.scan_status.status | esc), \((.scan_status.detail // .scan_status.reason // "no reason given") | esc)", ""
                  else empty end),
                 (if ($worse | length) > 0 then

@@ -316,7 +316,7 @@ unisupply v0.10.0.
 | Cache | Restores `~/.cache/unisupply` (maintainer and advisory data) at the start, under a key that changes every day, and saves it again before the gate (a hit on today's key is not saved again). A failing gate still keeps the data. It saves GitHub API calls. |
 | Scan | Writes the JSON report and a CycloneDX SBOM, evaluates the policy, and saves the exit code. The step always succeeds, so the steps after it run. The token is passed only in the environment. |
 | Text report | A second scan on the warm cache, for people to read. It is uploaded and never gates. v0.10.0 cannot write the text and the JSON report from one scan. |
-| Job summary | Renders the letter (or Pending and its reason), the deciding row, the next step and the rows worse than A (at most 20) from the JSON with `jq`. Scan-derived text is escaped, and the summary is cut below the 1 MiB limit. |
+| Job summary | Renders the letter (or Pending and its reason, or that the scan failed), the deciding row, the next step and the rows worse than A (at most 20) from the JSON with `jq`. Scan-derived text is escaped, and the summary is cut below the 1 MiB limit. |
 | Upload reports | Uploads the JSON, the SBOM and the text report, also when the gate fails. |
 | Gate | Runs last and fails the job with the scan's exit code (the message names its meaning). With exit 0 it still fails when the grade is Pending, unless `ALLOW_PENDING` is `"true"` (then it warns). |
 
