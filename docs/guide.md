@@ -358,8 +358,7 @@ Scan exit code: 2. The JSON report, the SBOM and the text report are in the job 
 
 * **The workflow token is limited per repository.** A large module tree, or many jobs that share one repository, can use
   the GitHub API allowance up. The daily cache helps. For large trees, store a token from a GitHub App or a personal
-  access token as a repository secret, and pass it as `GITHUB_TOKEN` in the Scan and Text report steps. No rate numbers
-  are given here: none were measured on a runner.
+  access token as a repository secret, and pass it as `GITHUB_TOKEN` in the Scan and Text report steps.
 * **unisupply v0.10.0 was built with Go 1.26.11.** A project whose `go.mod` needs a newer Go minor version (for
   example 1.27) gets a Pending grade for `vulnerability_scan`, with the reason "this unisupply was built with go1.N.x
   and cannot scan code that needs go1.M; rebuild unisupply with go1.M or newer". Pin a newer unisupply release when one
