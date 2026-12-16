@@ -302,7 +302,68 @@ See [Pending](grading.md#pending) for the rule. Two flags make the token a requi
 
 ## 4. GitHub Actions without the action
 
-The recipe is [`examples/ci-integration.yml`](../examples/ci-integration.yml).
+The recipe is [`examples/ci-integration.yml`](../examples/ci-integration.yml). Save it as
+`.github/workflows/supply-chain.yml`. It needs no secret beyond the workflow's own `GITHUB_TOKEN`, and it pins
+unisupply v0.10.0.
+
+### What it does
+
+| Step | What it does and why |
+| ---- | -------------------- |
+| Triggers | Pull requests that change `go.mod`, `go.sum` or the workflow file; pushes to the default branch; a weekly schedule, because letters move on day 14 and day 60 after a fix with no code change; a manual run. |
+| Checkout, Set up Go | `go-version-file: go.mod` puts your Go on `PATH`. unisupply runs `go mod graph` and `go list` on your module. |
+| Install unisupply | Downloads the release archive for the runner's architecture (`linux` amd64 or arm64), checks it against `SHA256SUMS`, runs `gh release verify-asset`, and adds it to `PATH`. A missing `SHA256SUMS` entry fails the step. |
+| Cache | Keeps `~/.cache/unisupply` (maintainer and advisory data) under a key that changes every day. It saves GitHub API calls. |
+| Scan | Writes the JSON report and a CycloneDX SBOM, evaluates the policy, and saves the exit code. The step always succeeds, so the steps after it run. The token is passed only in the environment. |
+| Text report | A second scan on the warm cache, for people to read. It is uploaded and never gates. v0.10.0 cannot write the text and the JSON report from one scan. |
+| Job summary | Renders the letter (or Pending and its reason), the deciding row, the next step and the rows worse than A (at most 20) from the JSON with `jq`. Scan-derived text is escaped, and the summary is cut below the 1 MiB limit. |
+| Upload reports | Uploads the JSON, the SBOM and the text report, also when the gate fails. |
+| Gate | Runs last and fails the job with the scan's exit code (the message names its meaning). With exit 0 it still fails when the grade is Pending, unless `ALLOW_PENDING` is `"true"` (then it warns). |
+
+The policy already fails a Pending grade through `max_grade` (section 3). The Gate step's check also covers a policy
+that has no `max_grade`.
+
+The summary for gin v1.12.0 (from the scan in section 1) reads:
+
+```markdown
+## unisupply grade: F
+
+Decided by: `golang.org/x/net`, score 95, called critical GO-2026-6612 (90); +5: fix for GO-2026-6612 available 68 days
+
+Next step: `go get golang.org/x/net@v0.64.0`, clears 17 advisories, the letter would be D
+
+| Module | Version | Letter | Score | Reason |
+| --- | --- | --- | --- | --- |
+| `golang.org/x/net` | v0.51.0 | F | 95 | called critical GO-2026-6612 (90); +5: fix for GO-2026-6612 available 68 days |
+| `golang.org/x/text` | v0.34.0 | D | 54 | imported high GO-2026-5970 (49); +5: fix for GO-2026-5970 available 154 days |
+| `github.com/quic-go/quic-go` | v0.59.0 | C | 50 | called medium GO-2026-5676 (45); +5: fix for GO-2026-5676 available 161 days |
+
+Scan exit code: 2. The JSON report, the SBOM and the text report are in the job artifact.
+```
+
+### What to change
+
+* **Version:** `UNISUPPLY_VERSION` in the job's `env`. The Install step builds the archive name from it and checks the
+  archive against that release's `SHA256SUMS`.
+* **Policy:** `UNISUPPLY_POLICY` holds the policy as JSON. Change the letter, or replace the file the Scan step writes
+  with `--policy your-file.json` or `--policy-preset moderate`. Keep `max_grade` in any policy. The moderate preset
+  also fails on archived dependencies, even on an A.
+* **Default branch:** `branches: [main]` under `push`.
+* **A module in a subdirectory:** set `defaults.run.working-directory` for the job, give `setup-go` the path
+  `sub/go.mod`, and prefix the three upload paths and the `paths:` filter with `sub/`.
+* **Pending:** set `ALLOW_PENDING: "true"` only when the job must not break on a network or database outage, and keep a
+  scheduled run that someone reads.
+
+### Cautions
+
+* **The workflow token is limited per repository.** A large module tree, or many jobs that share one repository, can use
+  the GitHub API allowance up. The daily cache helps. For large trees, store a token from a GitHub App or a personal
+  access token as a repository secret, and pass it as `GITHUB_TOKEN` in the Scan and Text report steps. No rate numbers
+  are given here: none were measured on a runner.
+* **unisupply v0.10.0 was built with Go 1.26.11.** A project whose `go.mod` needs a newer Go minor version (for
+  example 1.27) gets a Pending grade for `vulnerability_scan`, with the reason "this unisupply was built with go1.N.x
+  and cannot scan code that needs go1.M; rebuild unisupply with go1.M or newer". Pin a newer unisupply release when one
+  exists. See [Pending](grading.md#pending).
 
 ## 5. With the action
 

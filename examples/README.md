@@ -8,7 +8,7 @@ Ready-to-copy artifacts for the most common `unisupply` use cases. Drop them int
 | [`policy-moderate.json`](./policy-moderate.json) | Runtime defaults of the `--policy-preset moderate` preset. | General use. A reasonable starting point that fails on critical vulns and archived modules without blocking on every signal. |
 | [`policy-custom.json`](./policy-custom.json) | Every supported policy field populated, ready to tailor. | Custom org policies. Pair with [`policy-custom.md`](./policy-custom.md) for per-field documentation. |
 | [`policy-custom.md`](./policy-custom.md) | Per-field reference for the policy schema. | Read alongside `policy-custom.json` while building your own policy. |
-| [`ci-integration.yml`](./ci-integration.yml) | Drop-in GitHub Actions workflow that scans every push and PR. | CI gating. Pins unisupply by release tag and pins every action by SHA. |
+| [`ci-integration.yml`](./ci-integration.yml) | Drop-in GitHub Actions workflow for pull requests that touch `go.mod` or `go.sum`, pushes to the default branch and a weekly schedule. Installs a pinned unisupply release after a checksum and attestation check, writes a job summary, uploads the JSON report, SBOM and text report, and fails last on `max_grade` (a Pending grade fails too). | CI gating. Pins unisupply by release tag and every action by SHA. Walkthrough: [guide, section 4](../docs/guide.md#4-github-actions-without-the-action). |
 
 ## About the policy JSON files
 
