@@ -88,6 +88,94 @@ jobs:
         run: bats .github/scripts/tests/govulncheck-exit-code.bats
       - name: Run render-scan-report.sh bats tests
         run: bats .github/scripts/tests/render-scan-report.bats
+      - name: Run api-compat-report.sh bats tests
+        run: bats .github/scripts/tests/api-compat-report.bats
+
+  # Compares the exported Go API with the latest release, using gorelease.
+  # The list covers every change since that release, including changes
+  # already merged, not only this pull request's. The base tag decides what an
+  # incompatible change does: against a v0 base (a minor release may break
+  # the API) it is a warning plus the list in the job summary; against v1.0.0
+  # or later it fails the job. A comparison that could not run or is not
+  # usable (gorelease failed, no release tag, packages that could not be
+  # loaded, diagnostics) is a red job, so a silent non-run is never mistaken
+  # for a clean API. The job is not in "CI passed"'s needs, so it never
+  # blocks a merge. The v1.0.0 release PR adds it to the needs: that PR still
+  # compares against the last v0 release (v1.0.0 is tagged after the merge),
+  # so the breaking changes it ships only warn; every PR after the tag
+  # compares against v1.0.0, and an incompatible change blocks the merge.
+  api-compat:
+    name: API Compatibility
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      # pin: golang.org/x/exp/cmd/gorelease has no tags; bump the pseudo-version by hand.
+      GORELEASE_VERSION: 'v0.0.0-20261211212107-2c960c75c82f'
+    steps:
+      # All history and tags: the base is the latest release tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install gorelease
+        run: go install "golang.org/x/exp/cmd/gorelease@${GORELEASE_VERSION}"
+
+      - name: Find the latest release tag
+        id: base
+        run: |
+          base=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+          if [ -z "$base" ]; then
+            echo "::error::No release tag (vX.Y.Z) found to compare against."
+            exit 1
+          fi
+          echo "Comparing against $base"
+          echo "tag=$base" >> "$GITHUB_OUTPUT"
+
+      # gorelease's exit code is not the verdict: against a v0 base it exits 0
+      # even when it reports incompatible changes, and it exits 1 for a
+      # complete comparison too (incompatible changes against a v1 base,
+      # diagnostics, a base that is not the newest version the module proxy
+      # lists). So the verdict comes from its report; see
+      # api-compat-report.sh.
+      - name: Compare the exported API with the latest release
+        env:
+          BASE: ${{ steps.base.outputs.tag }}
+        run: |
+          set +e
+          gorelease -base="$BASE" > /tmp/gorelease.txt 2>&1
+          rc=$?
+          bash .github/scripts/api-compat-report.sh /tmp/gorelease.txt "$rc" "$BASE" >> "$GITHUB_STEP_SUMMARY"
+          verdict=$?
+          set -e
+          cat /tmp/gorelease.txt
+          case "$verdict" in
+            0)
+              echo "No incompatible API changes against $BASE."
+              ;;
+            1)
+              msg="Incompatible API changes against $BASE; see the job summary."
+              case "$BASE" in
+                # Before v1.0.0 a minor release may break the API.
+                v0.*) echo "::warning::$msg" ;;
+                *) echo "::error::$msg"; exit 1 ;;
+              esac
+              ;;
+            *)
+              # Fails against any base: nothing was compared, or the
+              # comparison is not usable as it stands.
+              echo "::error::No usable API comparison against $BASE (gorelease exit code $rc); see the job summary."
+              exit 1
+              ;;
+          esac
 
   test:
     name: Test (Go ${{ matrix.go }})
