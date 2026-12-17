@@ -54,11 +54,11 @@ unisupply ./
 # JSON output for CI ingestion
 unisupply ./ --format json --output results.json
 
-# Full PDF report (requires UNIDOC_LICENSE_API_KEY for PDF generation)
+# Full PDF report (requires UNIDOC_LICENSE_API_KEY for PDF generation;
+# GITHUB_TOKEN is read from the environment)
 unisupply ./ \
     --format pdf \
-    --output report.pdf \
-    --github-token "$GITHUB_TOKEN"
+    --output report.pdf
 
 # Policy-enforced run — exits 2 on violation
 unisupply ./ --policy-preset strict

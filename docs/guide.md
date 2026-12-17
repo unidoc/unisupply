@@ -23,7 +23,8 @@ must be at least 1.26.11. A first build on a cold cache takes about a minute.
 
 Or download a prebuilt archive from the [release page](https://github.com/unidoc/unisupply/releases/tag/v0.10.0). The
 assets are `unisupply-0.10.0-{linux,darwin}-{amd64,arm64}.tar.gz` and `unisupply-0.10.0-windows-amd64.zip`. Check the
-download against `SHA256SUMS`, then ask GitHub whether the file is the one attached to the release:
+download against `SHA256SUMS`, then ask GitHub whether the file is the one attached to the release. The
+`verify-asset` command needs `gh` 2.81.0 or newer:
 
 ```bash
 gh release download v0.10.0 -R unidoc/unisupply \
@@ -213,9 +214,9 @@ give the scan a policy.
 
 | Code | Meaning |
 | ---- | ------- |
-| 0 | Success. Without a policy this includes a grade of F or Pending. A Pending scan has `scan_status.status` `pending`. |
-| 1 | Runtime error: I/O failure, parse error, no `go.mod`. With `--format json` a JSON file is still written, with `scan_status` (for no `go.mod`: status `failed`, reason `no_go_mod`) and the error, and no grade. |
-| 2 | Policy violation: one or more rules failed. A scan that is also failed or interrupted exits 2, not 4. |
+| 0 | Success. Without a policy this includes a grade of F or Pending. A Pending scan has `scan_status.status` `pending`. A module with no dependencies prints "No dependencies found" and writes no report. |
+| 1 | Runtime error: I/O failure, parse error, no `go.mod`. With `--format json` a JSON file is still written, with `scan_status` (for no `go.mod`: status `failed`, reason `no_go_mod`) and the error, and no grade. An invalid policy file also exits 1; the full report, with the grade, is written first. |
+| 2 | Policy violation: one or more rules failed. A scan that is also failed or interrupted exits 2, not 4. A command-line error, such as an unknown flag, also exits 2, before any scan. |
 | 3 | Token precondition failure: `--require-github-token` is set and the token is missing, rejected or could not be validated. |
 | 4 | The scan failed or was interrupted and the report was still written. `scan_status.status` is `failed` or `interrupted`, with the reason in `scan_status.reason`. |
 
@@ -314,14 +315,15 @@ unisupply v0.10.0.
 | Checkout, Set up Go | `go-version-file: go.mod` puts your Go on `PATH`. unisupply runs `go mod graph` and `go list` on your module. |
 | Install unisupply | Downloads the release archive for the runner's architecture (`linux` amd64 or arm64), checks it against `SHA256SUMS`, runs `gh release verify-asset`, and adds it to `PATH`. A missing `SHA256SUMS` entry fails the step. |
 | Cache | Restores `~/.cache/unisupply` (maintainer and advisory data) at the start, under a key that changes every day, and saves it again before the gate (a hit on today's key is not saved again). A failing gate still keeps the data. It saves GitHub API calls. |
-| Scan | Writes the JSON report and a CycloneDX SBOM, evaluates the policy, and saves the exit code. The step always succeeds, so the steps after it run. The token is passed only in the environment. |
+| Scan | Writes the JSON report and a CycloneDX SBOM, evaluates the policy, and saves the exit code. The step succeeds whatever the scan's exit code, so the steps after it run; it fails before the scan only when `ALLOW_PENDING` is `"true"` and `UNISUPPLY_POLICY` is not a JSON object or `jq` is missing. The token is passed only in the environment. |
 | Text report | A second scan on the warm cache, for people to read. It is uploaded and never gates. v0.10.0 cannot write the text and the JSON report from one scan. |
-| Job summary | Renders the letter (or Pending and its reason, or that the scan failed), the deciding row, the next step and the rows worse than A (at most 20) from the JSON with `jq`. Scan-derived text is escaped, and the summary is cut below the 1 MiB limit. |
+| Job summary | Renders the letter (or Pending and its reason, or that the scan failed), the deciding row, the next step and the rows worse than A (at most 20) from the JSON with `jq`. Scan-derived text is escaped, and the summary is cut below the 1 MiB limit. A module with no dependencies has no report, and the summary says so. |
 | Upload reports | Uploads the JSON, the SBOM and the text report, also when the gate fails. |
-| Gate | Runs last and fails the job with the scan's exit code (the message names its meaning). With exit 0 it still fails when the grade is Pending, unless `ALLOW_PENDING` is `"true"` (then it warns). |
+| Gate | Runs last and fails the job with the scan's exit code (the message names its meaning). With exit 0 it still fails when the grade is Pending, unless `ALLOW_PENDING` is `"true"` (then it warns). Exit 0 with no report (a module with no dependencies) passes with a notice. |
 
-The policy already fails a Pending grade through `max_grade` (section 3). The Gate step's check also covers a policy
-that has no `max_grade`.
+The policy already fails a Pending grade through `max_grade` (section 3). With `ALLOW_PENDING: "true"` the Scan step
+adds `"allow_pending": true` to `UNISUPPLY_POLICY`, so the policy warns instead. The Gate step's check also covers a
+policy that has no `max_grade`.
 
 The summary for gin v1.12.0 (from the scan in section 1) reads:
 
@@ -352,13 +354,19 @@ Scan exit code: 2. The JSON report, the SBOM and the text report are in the job 
 * **A module in a subdirectory:** set `defaults.run.working-directory` for the job, give `setup-go` the path
   `sub/go.mod`, and prefix the three upload paths and the `paths:` filter with `sub/`.
 * **Pending:** set `ALLOW_PENDING: "true"` only when the job must not break on a network or database outage, and keep a
-  scheduled run that someone reads.
+  scheduled run that someone reads. The Scan step adds `"allow_pending": true` to `UNISUPPLY_POLICY` for you. With
+  `--policy your-file.json`, put `"allow_pending": true` in your file as well. A preset cannot take it: copy the
+  preset's rules (section 3) into a file instead.
 
 ### Cautions
 
 * **Do not make the workflow a required status check as it is.** The `pull_request` `paths:` filter means it does not
   run on other pull requests, and a required check that never runs leaves those pull requests waiting. Drop the filter
   if you want it required.
+* **A pull request that changes only code is not scanned.** The `paths:` filter runs the scan only when `go.mod`,
+  `go.sum` or the workflow file changes. Code can change the letter too: a pull request that starts calling a
+  vulnerable function that was only imported before can move the letter from C to D, and that shows only on the push
+  after the merge. Drop the filter to scan every pull request.
 * **The workflow token is limited per repository.** A large module tree, or many jobs that share one repository, can use
   the GitHub API allowance up. The daily cache helps. For large trees, store a token from a GitHub App or a personal
   access token as a repository secret, and pass it as `GITHUB_TOKEN` in the Scan and Text report steps.
@@ -428,3 +436,5 @@ The script then exits with the same code. On gin this ends with `unisupply exite
 stderr and `reports/unisupply.json` written. Upload `reports/` as your CI system's build artifact.
 
 The moderate preset includes `max_grade`, so a Pending scan fails the job with exit 2. A custom policy needs its own `max_grade`; see section 3.
+
+A module with no dependencies writes no JSON: there is nothing to grade. The exit code is still the policy's.

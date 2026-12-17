@@ -50,7 +50,9 @@ jobs:
       # A). Keep `max_grade` in any policy: a policy without it lets a Pending
       # grade pass (docs/guide.md, section 3).
       UNISUPPLY_POLICY: '{"max_grade": "C"}'
-      # Set to "true" to let a Pending grade pass with a warning.
+      # Set to "true" to let a Pending grade pass with a warning. The Scan
+      # step adds `"allow_pending": true` to UNISUPPLY_POLICY. It cannot change
+      # a preset or your own policy file: put `allow_pending` in your file.
       ALLOW_PENDING: "false"
     steps:
       - name: Checkout
@@ -109,20 +111,38 @@ jobs:
           key: unisupply-${{ runner.os }}-${{ steps.day.outputs.day }}
           restore-keys: unisupply-${{ runner.os }}-
 
-      # The exit code is saved and the step always succeeds, so the steps that
-      # follow run. The Gate step fails the job last. The token goes in the
-      # environment, never in --github-token.
+      # The exit code is saved and the step succeeds, so the steps that follow
+      # run. It fails only before the scan, when ALLOW_PENDING is "true" and
+      # jq is missing or UNISUPPLY_POLICY is not a JSON object. The Gate step
+      # fails the job last. The token goes in the environment, never in
+      # --github-token.
       - name: Scan
         id: scan
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          printf '%s\n' "$UNISUPPLY_POLICY" > "$RUNNER_TEMP/unisupply-policy.json"
+          set -euo pipefail
+          policy="$RUNNER_TEMP/unisupply-policy.json"
+          if [ "$ALLOW_PENDING" = "true" ]; then
+            # Without allow_pending in the policy, max_grade fails a Pending
+            # grade with exit 2 before the Gate step reads ALLOW_PENDING.
+            if ! command -v jq >/dev/null 2>&1; then
+              echo "::error::jq is needed to add allow_pending to the policy. It is preinstalled on GitHub-hosted runners; install it on other runners."
+              exit 1
+            fi
+            if ! printf '%s\n' "$UNISUPPLY_POLICY" | jq -e 'type == "object"' >/dev/null 2>&1; then
+              echo "::error::UNISUPPLY_POLICY is not a JSON object"
+              exit 1
+            fi
+            printf '%s\n' "$UNISUPPLY_POLICY" | jq '. + {allow_pending: true}' > "$policy"
+          else
+            printf '%s\n' "$UNISUPPLY_POLICY" > "$policy"
+          fi
           set +e
           unisupply ./ \
             --format json --output unisupply.json \
             --sbom-out unisupply.cdx.json \
-            --policy "$RUNNER_TEMP/unisupply-policy.json" \
+            --policy "$policy" \
             --progress plain --no-color
           rc=$?
           set -e
@@ -151,7 +171,13 @@ jobs:
             exit 1
           fi
           if [ ! -s unisupply.json ]; then
-            echo "unisupply did not write unisupply.json (scan exit code: ${SCAN_RC:-none}). See the job log." >> "$GITHUB_STEP_SUMMARY"
+            # Exit 0 without a report: the module has no dependencies (a
+            # failed scan of such a module still writes the JSON and exits 4).
+            if [ "${SCAN_RC:-}" = "0" ]; then
+              echo "unisupply wrote no report: the module has no dependencies, so there is nothing to grade. The policy passed (scan exit code: 0)." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "unisupply did not write unisupply.json (scan exit code: ${SCAN_RC:-none}). See the job log." >> "$GITHUB_STEP_SUMMARY"
+            fi
             exit 0
           fi
           out="$RUNNER_TEMP/unisupply-summary.md"
@@ -239,8 +265,9 @@ jobs:
           retention-days: 30
 
       # Last, so the summary and the artifact exist whatever the result. The
-      # policy above fails a Pending grade through `max_grade`; the Pending
-      # check here also covers a policy without `max_grade`.
+      # policy above fails a Pending grade through `max_grade` (unless
+      # ALLOW_PENDING added `allow_pending`); the Pending check here also
+      # covers a policy without `max_grade`.
       - name: Gate
         if: always() && steps.install.outcome == 'success'
         env:
@@ -253,8 +280,8 @@ jobs:
           fi
           case "$SCAN_RC" in
             0) ;;
-            1) echo "::error::unisupply exited with 1: a runtime error" ;;
-            2) echo "::error::unisupply exited with 2: a policy violation. See the job summary and the log." ;;
+            1) echo "::error::unisupply exited with 1: a runtime error or an invalid policy file" ;;
+            2) echo "::error::unisupply exited with 2: a policy violation, or a command-line error such as an unknown flag. See the job summary and the log." ;;
             3) echo "::error::unisupply exited with 3: the GitHub token precondition failed" ;;
             4) echo "::error::unisupply exited with 4: the scan failed or was interrupted. See scan_status in unisupply.json." ;;
             *) echo "::error::unisupply exited with $SCAN_RC" ;;
@@ -263,8 +290,10 @@ jobs:
             exit "$SCAN_RC"
           fi
           if [ ! -s unisupply.json ]; then
-            echo "::error::unisupply.json is missing"
-            exit 1
+            # Exit 0 without a report: the module has no dependencies and the
+            # policy passed. A failed scan of such a module exits 4.
+            echo "::notice::unisupply wrote no report: the module has no dependencies, so there is nothing to grade"
+            exit 0
           fi
           if ! command -v jq >/dev/null 2>&1; then
             echo "::error::jq is needed to check the grade. It is preinstalled on GitHub-hosted runners; install it on other runners."
