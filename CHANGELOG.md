@@ -7,6 +7,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 <!-- Add new entries here as they land on `development`. -->
 
+### Improvements
+
+#### Documentation
+
+- **A usage guide, [`docs/guide.md`](docs/guide.md), walks through scanning and gating a Go repository.** It covers the first
+  scan, reading the letter, the deciding row, the next step and Pending, fixing what a scan finds and why the letter may
+  not reach A, and choosing a gate: the presets against a custom `max_grade`, `allow_pending`, the exit codes and the
+  GitHub token. It states that a policy without `max_grade` lets a Pending grade pass. It also has a GitLab CI job and a
+  plain-shell example that keep the JSON report when the gate fails (groundwork for #175).
+- **`examples/ci-integration.yml` is rewritten for v0.10.0.** It installs a pinned release after a `SHA256SUMS` check and
+  `gh release verify-asset` (the old file pinned v0.4.0 and used `go install`), passes the token only in the environment (the
+  old file used `--github-token`), scans on pull requests that touch `go.mod` or `go.sum`, on pushes and on a weekly
+  schedule, writes a job summary, uploads the JSON report, the SBOM and a text report, and fails last with a gate that
+  also fails a Pending grade (groundwork for #175).
+
 ## [0.10.0] - 2026-12-03
 
 Grading and robustness release. The grade follows Grading v2.1 (rules version 3): a row counts per upgrade, a fix under

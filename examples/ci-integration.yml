@@ -1,19 +1,38 @@
-# Drop-in GitHub Actions integration for unisupply.
+# Drop-in GitHub Actions workflow for unisupply v0.10.0.
 #
-# Add this as `.github/workflows/supply-chain.yml` in your project. It scans
-# every push and pull request, enforces the policy file at the repo root, and
-# uploads the JSON report as a workflow artifact even when the policy gate
-# fails. Replace `v0.4.0` with the unisupply release you want to pin to.
+# Where: save this file as `.github/workflows/supply-chain.yml` in your project.
 #
-# Action SHAs below match the pinning the unisupply project uses for itself.
-# Update them when you bump action major versions.
+# What it does: installs a pinned unisupply release after checking its SHA-256
+# digest and its release attestation, scans the module, writes a job summary
+# (the letter, the deciding row, the next step), uploads the JSON report, the
+# SBOM and a text report as an artifact, and fails the job last, so the reports
+# are kept when the gate fails.
+#
+# What to change:
+#   * UNISUPPLY_VERSION: the release to pin.
+#   * UNISUPPLY_POLICY: the worst letter you accept (see the comment there).
+#   * `branches: [main]`: your default branch.
+#   * A module in a subdirectory: see docs/guide.md, section 4.
+#
+# It needs no secret beyond the workflow's own GITHUB_TOKEN.
+#
+# Walkthrough: docs/guide.md, section 4.
 
 name: Supply chain
 
 on:
-  push:
-    branches: [main, master, development]
   pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - .github/workflows/supply-chain.yml
+  push:
+    branches: [main] # use your default branch
+  # Letters move on day 14 and day 60 after a fix is released, with no code
+  # change, so scan on a schedule as well.
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,40 +41,301 @@ jobs:
   unisupply:
     name: unisupply scan
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     env:
-      UNISUPPLY_VERSION: v0.4.0
+      UNISUPPLY_VERSION: v0.10.0
+      # The gate. Change the letter, or replace the policy file written in the
+      # Scan step with `--policy your-file.json` or `--policy-preset moderate`
+      # (the moderate preset also fails on archived dependencies, even on an
+      # A). Keep `max_grade` in any policy: a policy without it lets a Pending
+      # grade pass (docs/guide.md, section 3).
+      UNISUPPLY_POLICY: '{"max_grade": "C"}'
+      # Set to "true" to let a Pending grade pass with a warning. The Scan
+      # step adds `"allow_pending": true` to UNISUPPLY_POLICY. It cannot change
+      # a preset or your own policy file: put `allow_pending` in your file.
+      # The Gate step then also passes, with a warning, a scan that failed for
+      # a transient reason (vulnerability database unreachable, network, rate
+      # limit). A scan that ran out of time or was interrupted, and a permanent
+      # failure, still fail the job.
+      ALLOW_PENDING: "false"
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      # unisupply runs `go mod graph` and `go list`, so Go must be on PATH.
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          go-version: "1.26"
-          cache: true
+          go-version-file: go.mod
 
       - name: Install unisupply
+        id: install
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          go install "github.com/unidoc/unisupply/cmd/unisupply@${UNISUPPLY_VERSION}"
-          unisupply --version
+          set -euo pipefail
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64 ;;
+            ARM64) arch=arm64 ;;
+            *)
+              echo "::error::unsupported runner architecture: $RUNNER_ARCH"
+              exit 1
+              ;;
+          esac
+          name="unisupply-${UNISUPPLY_VERSION#v}-linux-${arch}"
+          dir="$RUNNER_TEMP/unisupply"
+          mkdir -p "$dir"
+          gh release download "$UNISUPPLY_VERSION" -R unidoc/unisupply \
+            -p "${name}.tar.gz" -p SHA256SUMS -D "$dir"
+          cd "$dir"
+          # --ignore-missing passes when no line matches, so check for the line first.
+          if ! grep -Eq "^[0-9a-f]{64}  ${name}\.tar\.gz\$" SHA256SUMS; then
+            echo "::error::SHA256SUMS has no entry for ${name}.tar.gz"
+            exit 1
+          fi
+          sha256sum --check --ignore-missing SHA256SUMS
+          gh release verify-asset "$UNISUPPLY_VERSION" "${name}.tar.gz" -R unidoc/unisupply
+          tar -xzf "${name}.tar.gz"
+          echo "$dir/$name" >> "$GITHUB_PATH"
+          "$dir/$name/unisupply" --version
 
+      # Maintainer, advisory and known-exploited data. The cache saves GitHub
+      # API calls. A new key each day keeps the data fresh.
+      - name: Cache key
+        id: day
+        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      # Restore here and save in the Save step below: the save that
+      # actions/cache runs after the job only runs when the job succeeds.
+      - name: Restore unisupply data
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/unisupply
+          key: unisupply-${{ runner.os }}-${{ steps.day.outputs.day }}
+          restore-keys: unisupply-${{ runner.os }}-
+
+      # The exit code is saved and the step succeeds, so the steps that follow
+      # run. It fails only before the scan, when ALLOW_PENDING is "true" and
+      # jq is missing or UNISUPPLY_POLICY is not a JSON object. The Gate step
+      # fails the job last. The token goes in the environment, never in
+      # --github-token.
       - name: Scan
+        id: scan
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          policy="$RUNNER_TEMP/unisupply-policy.json"
+          if [ "$ALLOW_PENDING" = "true" ]; then
+            # Without allow_pending in the policy, max_grade fails a Pending
+            # grade with exit 2 before the Gate step reads ALLOW_PENDING.
+            if ! command -v jq >/dev/null 2>&1; then
+              echo "::error::jq is needed to add allow_pending to the policy. It is preinstalled on GitHub-hosted runners; install it on other runners."
+              exit 1
+            fi
+            if ! printf '%s\n' "$UNISUPPLY_POLICY" | jq -e 'type == "object"' >/dev/null 2>&1; then
+              echo "::error::UNISUPPLY_POLICY is not a JSON object"
+              exit 1
+            fi
+            printf '%s\n' "$UNISUPPLY_POLICY" | jq '. + {allow_pending: true}' > "$policy"
+          else
+            printf '%s\n' "$UNISUPPLY_POLICY" > "$policy"
+          fi
+          set +e
           unisupply ./ \
-            --format json \
-            --output unisupply.json \
-            --policy ./policy.json \
-            --github-token "$GITHUB_TOKEN"
+            --format json --output unisupply.json \
+            --sbom-out unisupply.cdx.json \
+            --policy "$policy" \
+            --progress plain --no-color
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
 
-      # Always upload, even when the previous step exits 2 on a policy
-      # violation, so the report is available for triage.
-      - name: Upload report
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+      # A second scan on a warm cache, for people to read. Its exit code is
+      # ignored: the Gate step reads the first scan.
+      - name: Text report
+        if: always() && steps.install.outcome == 'success'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          unisupply ./ --progress none --no-color > unisupply.txt \
+            || echo "::warning::the text report scan exited with code $?"
+
+      - name: Job summary
+        if: always() && steps.install.outcome == 'success'
+        env:
+          SCAN_RC: ${{ steps.scan.outputs.rc }}
+        run: |
+          set -euo pipefail
+          if ! command -v jq >/dev/null 2>&1; then
+            echo "::error::jq is needed to render the job summary. It is preinstalled on GitHub-hosted runners; install it on other runners."
+            exit 1
+          fi
+          if [ ! -s unisupply.json ]; then
+            # Exit 0 without a report: the module has no dependencies (a
+            # failed scan of such a module still writes the JSON and exits 4).
+            if [ "${SCAN_RC:-}" = "0" ]; then
+              echo "unisupply wrote no report: the module has no dependencies, so there is nothing to grade. The policy passed (scan exit code: 0)." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "unisupply did not write unisupply.json (scan exit code: ${SCAN_RC:-none}). See the job log." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          out="$RUNNER_TEMP/unisupply-summary.md"
+          jq -r --arg rc "${SCAN_RC:-none}" '
+            def cut: if length > 1000 then .[:1000] + "..." else . end;
+            def esc: tostring | cut | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")
+              | gsub("\\["; "&#91;") | gsub("\\]"; "&#93;") | gsub("\\|"; "&#124;")
+              | gsub("`"; "&#96;") | gsub("[\r\n]+"; " ");
+            def code: tostring | gsub("[`|\r\n]"; "") | "`" + . + "`";
+            (.grade // {}) as $g
+            | ($g.letter // "") as $letter
+            | (($g.rows // []) + [($g.tree_rows // [])[] | {module: ("whole-tree rule " + .rule), version: "", letter, estimated, score, reason}]
+               | map(select((.letter // "") != "" and .letter != "A")) | sort_by(-.score)) as $worse
+            | ($g.pending != null) as $pend
+            | (.scan_status.status // "") as $status
+            | [
+                (if $letter != "" then "## unisupply grade: \($letter | esc)\(if $g.estimated then "*" else "" end)"
+                 elif $pend then "## unisupply grade: Pending"
+                 else "## unisupply: no grade" end),
+                "",
+                (if $letter == "" and ($pend | not) then
+                   (if $status == "failed" then "The scan failed: \((.scan_status.detail // .scan_status.reason // "no reason given") | esc)"
+                    elif $status == "interrupted" then "The scan was interrupted: \((.scan_status.detail // .scan_status.reason // "no reason given") | esc)"
+                    else "No grade was produced." end),
+                   ""
+                 else empty end),
+                (if $letter == "" and $pend then
+                   "No letter: a check the grade needs did not run.",
+                   "",
+                   "* Check: \($g.pending.check // "unknown" | code)",
+                   "* Reason: \($g.pending.reason // "not given" | esc)",
+                   ""
+                 else empty end),
+                (if $g.estimated then "`*` marks an estimate: an unpublished severity was scored as medium.", "" else empty end),
+                (if $g.deciding then "Decided by: \($g.deciding.module | code), score \($g.deciding.score), \($g.deciding.reason | esc)", "" else empty end),
+                (if $g.next_step then
+                   "Next step: \($g.next_step.command | code), clears \(($g.next_step.clears // []) | length) advisories"
+                   + (if $g.next_step.letter_after then ", the letter would be \($g.next_step.letter_after | esc)" else "" end),
+                   ""
+                 else empty end),
+                (if (.scan_status.status // "complete") != "complete" and ($letter != "" or $pend) then
+                   "Scan status: \(.scan_status.status | esc), \((.scan_status.detail // .scan_status.reason // "no reason given") | esc)", ""
+                 else empty end),
+                (if ($worse | length) > 0 then
+                   "| Module | Version | Letter | Score | Reason |",
+                   "| --- | --- | --- | --- | --- |",
+                   ($worse[:20][] | "| \(.module | code) | \((.version // "") | esc) | \(.letter | esc)\(if .estimated then "*" else "" end) | \(.score) | \(.reason | esc) |"),
+                   (if ($worse | length) > 20 then "", "and \(($worse | length) - 20) more rows. See the JSON report." else empty end),
+                   ""
+                 else empty end),
+                "Scan exit code: \($rc). The JSON report, the SBOM and the text report are in the job artifact."
+              ] | .[]
+          ' unisupply.json > "$out"
+          # The step summary limit is 1 MiB: cut on a line boundary below it.
+          if [ "$(wc -c < "$out")" -gt 900000 ]; then
+            head -c 900000 "$out" | sed '$d' > "$out.cut"
+            printf '\n\nThe summary was cut: it was over 900000 bytes. See the JSON report.\n' >> "$out.cut"
+            mv "$out.cut" "$out"
+          fi
+          cat "$out" >> "$GITHUB_STEP_SUMMARY"
+
+      # Saved even when the gate fails later. A hit on today's key is not saved
+      # again: cache keys are immutable.
+      - name: Save unisupply data
+        if: always() && steps.install.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          name: unisupply-report
-          path: unisupply.json
+          path: ~/.cache/unisupply
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # The artifact name must be unique within the run. `strategy.job-index`
+      # is documented only for matrix jobs, so the job id and the attempt
+      # number are used instead. If you add a matrix, add the matrix values to
+      # the name.
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: unisupply-${{ github.job }}-${{ github.run_attempt }}
+          path: |
+            unisupply.json
+            unisupply.cdx.json
+            unisupply.txt
+          if-no-files-found: warn
           retention-days: 30
+
+      # Last, so the summary and the artifact exist whatever the result. The
+      # policy above fails a Pending grade through `max_grade` (unless
+      # ALLOW_PENDING added `allow_pending`); the Pending check here also
+      # covers a policy without `max_grade`. unisupply exits 4 when the scan
+      # failed, even with `allow_pending`: with ALLOW_PENDING "true" this step
+      # passes that exit with a warning only when the failure is transient.
+      - name: Gate
+        if: always() && steps.install.outcome == 'success'
+        env:
+          SCAN_RC: ${{ steps.scan.outputs.rc }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${SCAN_RC:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::the scan did not run: no exit code was recorded"
+            exit 1
+          fi
+          # Exit 4 from a scan that failed for a transient reason (an
+          # unreachable vulnerability database, a network error or timeout in
+          # a module download, rate limiting, a scan child killed or out of
+          # memory) is an outage: with ALLOW_PENDING "true" it warns here and
+          # the grade check below warns too. A scan that ran out of time or
+          # was interrupted is not "failed", so it still fails. A policy
+          # violation exits 2 first, so this cannot hide one.
+          transient=""
+          if [ "$SCAN_RC" = "4" ] && [ "$ALLOW_PENDING" = "true" ] && [ -s unisupply.json ] \
+            && command -v jq >/dev/null 2>&1; then
+            transient="$(jq -r 'if .scan_status.status == "failed" and .scan_status.kind == "transient" then .scan_status.reason // "unknown" else "" end' unisupply.json 2>/dev/null)" || transient=""
+          fi
+          case "$SCAN_RC" in
+            0) ;;
+            1) echo "::error::unisupply exited with 1: a runtime error or an invalid policy file" ;;
+            2) echo "::error::unisupply exited with 2: a policy violation, or a command-line error such as an unknown flag. See the job summary and the log." ;;
+            3) echo "::error::unisupply exited with 3: the GitHub token precondition failed" ;;
+            4)
+              if [ -n "$transient" ]; then
+                echo "::warning::unisupply exited with 4: the scan failed for a reason a retry can fix ($transient). ALLOW_PENDING is \"true\", so the job does not fail on it."
+              else
+                echo "::error::unisupply exited with 4: the scan failed or was interrupted. See scan_status in unisupply.json."
+              fi
+              ;;
+            *) echo "::error::unisupply exited with $SCAN_RC" ;;
+          esac
+          if [ "$SCAN_RC" != "0" ] && [ -z "$transient" ]; then
+            exit "$SCAN_RC"
+          fi
+          if [ ! -s unisupply.json ]; then
+            # Exit 0 without a report: the module has no dependencies and the
+            # policy passed. A failed scan of such a module exits 4.
+            echo "::notice::unisupply wrote no report: the module has no dependencies, so there is nothing to grade"
+            exit 0
+          fi
+          if ! command -v jq >/dev/null 2>&1; then
+            echo "::error::jq is needed to check the grade. It is preinstalled on GitHub-hosted runners; install it on other runners."
+            exit 1
+          fi
+          letter="$(jq -r '.grade.letter // ""' unisupply.json)"
+          pending="$(jq -r '.grade.pending.check // ""' unisupply.json)"
+          status="$(jq -r '.scan_status.status // ""' unisupply.json)"
+          if [ -z "$letter" ] || [ -n "$pending" ] || [ "$status" != "complete" ]; then
+            if [ -z "$letter" ]; then
+              msg="there is no grade: Pending '${pending:-none}', scan status '${status:-none}'"
+            else
+              msg="the grade ${letter} is not final: scan status '${status:-none}'"
+            fi
+            if [ "$ALLOW_PENDING" = "true" ]; then
+              echo "::warning::$msg"
+            else
+              echo "::error::$msg"
+              exit 1
+            fi
+          fi

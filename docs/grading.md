@@ -510,7 +510,7 @@ no grade is available (grading was not run), and it fails on Pending unless `all
 passed on "no result" is never silent. A letter that was given without archived flags that could change it
 (`grade.archived_unread` is not empty) is not a silent pass either: with `max_grade: "A"` it fails (the letter could be one band
 worse), and with a looser maximum it passes with a warning naming the number of unread flags and saying to set `GITHUB_TOKEN`. The old `max_risk_score` and `max_overall_score` are gone, and a policy file that
-still contains them is rejected. See [examples/policy-custom.md](../examples/policy-custom.md) for every policy field.
+still contains them is rejected. See [examples/policy-custom.md](../examples/policy-custom.md) for every policy field. To set up a gate, see [Choosing a gate](guide.md#3-choosing-a-gate), and for a GitHub Actions workflow [section 4](guide.md#4-github-actions-without-the-action) of the guide.
 
 The exit code reflects the grade only when a policy is given (`--policy` or `--policy-preset`): without one, a grade of
 F still exits 0. A scan that failed or was interrupted exits 4 after writing its report (`scan_status.status` `failed` or

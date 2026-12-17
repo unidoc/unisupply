@@ -53,6 +53,12 @@ reads `PASS (1 warning): ...` followed by the warning line. Without
 Use it for a gate that must not break on a network or vulnerability
 database outage, and keep a second check (for example a scheduled report)
 that looks at Pending. It has no effect without `max_grade`.
+It only lets the policy pass: when the scan itself failed (for example the
+vulnerability database could not be reached), unisupply still exits `4`
+after the policy passes. A gate that must not break on an outage also has
+to pass exit `4` when `scan_status.status` is `failed` and
+`scan_status.kind` is `transient`, as the workflow in
+`examples/ci-integration.yml` does. A policy violation exits `2` first.
 
 #### `.max_ci_score` *(int, 0–100)*
 Gate on the CI/CD scanner's overall score (workflow pinning,

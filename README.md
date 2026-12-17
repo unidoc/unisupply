@@ -45,6 +45,8 @@ post-1.0 follow-ups; for now use `go install` or the release tarballs.
 
 ## Quick start
 
+For a walkthrough (first scan, fixing what it finds, choosing a gate, CI recipes), see [docs/guide.md](docs/guide.md).
+
 ```bash
 # Scan the current module
 unisupply ./
@@ -52,11 +54,11 @@ unisupply ./
 # JSON output for CI ingestion
 unisupply ./ --format json --output results.json
 
-# Full PDF report (requires UNIDOC_LICENSE_API_KEY for PDF generation)
+# Full PDF report (requires UNIDOC_LICENSE_API_KEY for PDF generation;
+# GITHUB_TOKEN is read from the environment)
 unisupply ./ \
     --format pdf \
-    --output report.pdf \
-    --github-token "$GITHUB_TOKEN"
+    --output report.pdf
 
 # Policy-enforced run — exits 2 on violation
 unisupply ./ --policy-preset strict
@@ -659,6 +661,7 @@ documented local-mirror workflow is not yet available — track it before relyin
 
 ## Documentation
 
+- [docs/guide.md](docs/guide.md) — using unisupply on your Go repository: first scan, fixes, gates, CI
 - [docs/grading.md](docs/grading.md) — how the letter is decided (rules version 3)
 - [docs/scanners.md](docs/scanners.md) — scanner reference
 - [Security policy](https://github.com/unidoc/.github/blob/master/SECURITY.md) — vulnerability reporting and supported versions
