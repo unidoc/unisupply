@@ -53,6 +53,10 @@ jobs:
       # Set to "true" to let a Pending grade pass with a warning. The Scan
       # step adds `"allow_pending": true` to UNISUPPLY_POLICY. It cannot change
       # a preset or your own policy file: put `allow_pending` in your file.
+      # The Gate step then also passes, with a warning, a scan that failed for
+      # a transient reason (vulnerability database unreachable, network, rate
+      # limit). A scan that ran out of time or was interrupted, and a permanent
+      # failure, still fail the job.
       ALLOW_PENDING: "false"
     steps:
       - name: Checkout
@@ -267,7 +271,9 @@ jobs:
       # Last, so the summary and the artifact exist whatever the result. The
       # policy above fails a Pending grade through `max_grade` (unless
       # ALLOW_PENDING added `allow_pending`); the Pending check here also
-      # covers a policy without `max_grade`.
+      # covers a policy without `max_grade`. unisupply exits 4 when the scan
+      # failed, even with `allow_pending`: with ALLOW_PENDING "true" this step
+      # passes that exit with a warning only when the failure is transient.
       - name: Gate
         if: always() && steps.install.outcome == 'success'
         env:
@@ -278,15 +284,33 @@ jobs:
             echo "::error::the scan did not run: no exit code was recorded"
             exit 1
           fi
+          # Exit 4 from a scan that failed for a transient reason (an
+          # unreachable vulnerability database, a network error or timeout in
+          # a module download, rate limiting, a scan child killed or out of
+          # memory) is an outage: with ALLOW_PENDING "true" it warns here and
+          # the grade check below warns too. A scan that ran out of time or
+          # was interrupted is not "failed", so it still fails. A policy
+          # violation exits 2 first, so this cannot hide one.
+          transient=""
+          if [ "$SCAN_RC" = "4" ] && [ "$ALLOW_PENDING" = "true" ] && [ -s unisupply.json ] \
+            && command -v jq >/dev/null 2>&1; then
+            transient="$(jq -r 'if .scan_status.status == "failed" and .scan_status.kind == "transient" then .scan_status.reason // "unknown" else "" end' unisupply.json 2>/dev/null)" || transient=""
+          fi
           case "$SCAN_RC" in
             0) ;;
             1) echo "::error::unisupply exited with 1: a runtime error or an invalid policy file" ;;
             2) echo "::error::unisupply exited with 2: a policy violation, or a command-line error such as an unknown flag. See the job summary and the log." ;;
             3) echo "::error::unisupply exited with 3: the GitHub token precondition failed" ;;
-            4) echo "::error::unisupply exited with 4: the scan failed or was interrupted. See scan_status in unisupply.json." ;;
+            4)
+              if [ -n "$transient" ]; then
+                echo "::warning::unisupply exited with 4: the scan failed for a reason a retry can fix ($transient). ALLOW_PENDING is \"true\", so the job does not fail on it."
+              else
+                echo "::error::unisupply exited with 4: the scan failed or was interrupted. See scan_status in unisupply.json."
+              fi
+              ;;
             *) echo "::error::unisupply exited with $SCAN_RC" ;;
           esac
-          if [ "$SCAN_RC" != "0" ]; then
+          if [ "$SCAN_RC" != "0" ] && [ -z "$transient" ]; then
             exit "$SCAN_RC"
           fi
           if [ ! -s unisupply.json ]; then
@@ -303,7 +327,11 @@ jobs:
           pending="$(jq -r '.grade.pending.check // ""' unisupply.json)"
           status="$(jq -r '.scan_status.status // ""' unisupply.json)"
           if [ -z "$letter" ] || [ -n "$pending" ] || [ "$status" != "complete" ]; then
-            msg="there is no grade: Pending '${pending:-none}', scan status '${status:-none}'"
+            if [ -z "$letter" ]; then
+              msg="there is no grade: Pending '${pending:-none}', scan status '${status:-none}'"
+            else
+              msg="the grade ${letter} is not final: scan status '${status:-none}'"
+            fi
             if [ "$ALLOW_PENDING" = "true" ]; then
               echo "::warning::$msg"
             else

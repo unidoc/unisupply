@@ -116,8 +116,12 @@ SUPPLY-CHAIN GRADE: PENDING
 ```
 
 Pending means no result. It does not mean a pass. A timeout, a scan that needs a newer Go than unisupply was built with
-and a missing maintenance record can all cause it. The full list is in [Pending](grading.md#pending). Without a policy,
-a Pending scan still exits 0; section 3 shows how a gate handles it.
+and a missing maintenance record can all cause it. The full list is in [Pending](grading.md#pending). The exit code
+depends on the cause. When the scan ran but a check was skipped or missing (`--offline`, a missing maintenance
+record), `scan_status.status` is `pending` and, without a policy, the scan exits 0. When the scan failed or did not
+finish (a newer Go, an unreachable vulnerability database, a timeout), `scan_status.status` is `failed` or
+`interrupted` and the scan exits 4, unless a policy rule fails first (exit 2; `max_grade` without `allow_pending`
+fails on a Pending grade). Section 3 shows how a gate handles both.
 
 ### Read the result in a script
 
@@ -214,11 +218,11 @@ give the scan a policy.
 
 | Code | Meaning |
 | ---- | ------- |
-| 0 | Success. Without a policy this includes a grade of F or Pending. A Pending scan has `scan_status.status` `pending`. A module with no dependencies prints "No dependencies found" and writes no report. |
+| 0 | Success. Without a policy this includes a grade of F, and a Pending grade whose `scan_status.status` is `pending`. A Pending grade from a scan that failed or was interrupted exits 4. A module with no dependencies prints "No dependencies found" and writes no report. |
 | 1 | Runtime error: I/O failure, parse error, no `go.mod`. With `--format json` a JSON file is still written, with `scan_status` (for no `go.mod`: status `failed`, reason `no_go_mod`) and the error, and no grade. An invalid policy file also exits 1; the full report, with the grade, is written first. |
 | 2 | Policy violation: one or more rules failed. A scan that is also failed or interrupted exits 2, not 4. A command-line error, such as an unknown flag, also exits 2, before any scan. |
 | 3 | Token precondition failure: `--require-github-token` is set and the token is missing, rejected or could not be validated. |
-| 4 | The scan failed or was interrupted and the report was still written. `scan_status.status` is `failed` or `interrupted`, with the reason in `scan_status.reason`. |
+| 4 | The scan failed or was interrupted and the report was still written. `scan_status.status` is `failed` or `interrupted`, with the reason in `scan_status.reason` and whether a retry can help in `scan_status.kind` (`transient`, `permanent`, `too_large`). A policy with `allow_pending` does not change it. |
 
 Policy violations are printed to stderr. With `--output`, the report is still written when the exit code is 2.
 
@@ -279,6 +283,12 @@ So always set `max_grade` in a gate, at least `"F"`: `{"max_grade": "F"}` fails 
 grade. Use `allow_pending` only when the gate must not break on a network or database outage, and keep a scheduled scan
 that looks at Pending. A pass with `allow_pending` is never silent: it prints the warning.
 
+`allow_pending` only lets the policy pass. When the scan itself failed, for example because the vulnerability database
+could not be reached, unisupply still exits 4 after the policy passes (`scan_status.status` is `failed`). A gate that
+must not break on an outage has to treat that exit code too: pass it only when `scan_status.status` is `failed` and
+`scan_status.kind` is `transient`. The
+workflow in section 4 does this. A policy violation exits 2 before the exit 4, so this cannot hide one.
+
 ### Why a token matters for a gate
 
 Archived flags come from the GitHub API. Without a token GitHub allows 60 requests an hour, so a project with more than
@@ -319,11 +329,19 @@ unisupply v0.10.0.
 | Text report | A second scan on the warm cache, for people to read. It is uploaded and never gates. v0.10.0 cannot write the text and the JSON report from one scan. |
 | Job summary | Renders the letter (or Pending and its reason, or that the scan failed), the deciding row, the next step and the rows worse than A (at most 20) from the JSON with `jq`. Scan-derived text is escaped, and the summary is cut below the 1 MiB limit. A module with no dependencies has no report, and the summary says so. |
 | Upload reports | Uploads the JSON, the SBOM and the text report, also when the gate fails. |
-| Gate | Runs last and fails the job with the scan's exit code (the message names its meaning). With exit 0 it still fails when the grade is Pending, unless `ALLOW_PENDING` is `"true"` (then it warns). Exit 0 with no report (a module with no dependencies) passes with a notice. |
+| Gate | Runs last and fails the job with the scan's exit code (the message names its meaning). With exit 0 it still fails when the grade is Pending, unless `ALLOW_PENDING` is `"true"` (then it warns). With `ALLOW_PENDING: "true"`, exit 4 from a failed scan with `scan_status.kind` `transient` warns instead of failing. Exit 0 with no report (a module with no dependencies) passes with a notice. |
 
 The policy already fails a Pending grade through `max_grade` (section 3). With `ALLOW_PENDING: "true"` the Scan step
 adds `"allow_pending": true` to `UNISUPPLY_POLICY`, so the policy warns instead. The Gate step's check also covers a
 policy that has no `max_grade`.
+
+unisupply still exits 4 when the scan failed, even when the policy passed. With `ALLOW_PENDING: "true"` the Gate step
+passes that exit, with a warning, only when `scan_status.status` is `failed` and `scan_status.kind` is `transient`: the
+vulnerability database could not be reached (`vulndb_unreachable`), a module download failed on a network error or a
+network timeout (`module_fetch`), a service rate-limited the scan (`rate_limited`), or the scan child was killed or ran
+out of memory (`scan_killed`, `out_of_memory`). A scan that ran out of time (`scan_deadline`) or was interrupted, a
+project that needs a newer Go and every other permanent failure still fail the job with exit 4, and so does a missing
+report. A policy violation exits 2 before the exit 4, so `ALLOW_PENDING` cannot hide one.
 
 The summary for gin v1.12.0 (from the scan in section 1) reads:
 
@@ -354,7 +372,9 @@ Scan exit code: 2. The JSON report, the SBOM and the text report are in the job 
 * **A module in a subdirectory:** set `defaults.run.working-directory` for the job, give `setup-go` the path
   `sub/go.mod`, and prefix the three upload paths and the `paths:` filter with `sub/`.
 * **Pending:** set `ALLOW_PENDING: "true"` only when the job must not break on a network or database outage, and keep a
-  scheduled run that someone reads. The Scan step adds `"allow_pending": true` to `UNISUPPLY_POLICY` for you. With
+  scheduled run that someone reads. The Scan step adds `"allow_pending": true` to `UNISUPPLY_POLICY` for you, and the
+  Gate step passes a transient scan failure (exit 4) with a warning; a scan that ran out of time or was interrupted,
+  and a permanent failure, still fail. With
   `--policy your-file.json`, put `"allow_pending": true` in your file as well. A preset cannot take it: copy the
   preset's rules (section 3) into a file instead.
 
