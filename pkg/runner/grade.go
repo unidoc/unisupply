@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unidoc/unisupply/internal/netlog"
 	"github.com/unidoc/unisupply/pkg/grade"
-	"github.com/unidoc/unisupply/pkg/netlog"
 	"github.com/unidoc/unisupply/pkg/offline"
 	"github.com/unidoc/unisupply/pkg/parser"
 	"github.com/unidoc/unisupply/pkg/resolver"

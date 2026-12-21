@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/unidoc/unisupply/pkg/netlog"
+	"github.com/unidoc/unisupply/internal/netlog"
 )
 
 func TestHTTPClient_BodyCappedAtMaxBytes(t *testing.T) {

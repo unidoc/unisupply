@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/unidoc/unisupply/pkg/netlog"
+	"github.com/unidoc/unisupply/internal/netlog"
 )
 
 // fakeChildEnv names the fake that a test binary started as the govulncheck child runs in place of govulncheck (see

@@ -20,7 +20,7 @@ import (
 
 	"golang.org/x/vuln/scan"
 
-	"github.com/unidoc/unisupply/pkg/netlog"
+	"github.com/unidoc/unisupply/internal/netlog"
 )
 
 // vulnChildEnv is the environment variable that makes an executable run as the govulncheck child: it is set to "1" in

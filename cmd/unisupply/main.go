@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/unidoc/unisupply/internal/netlog"
 	"github.com/unidoc/unisupply/internal/version"
 	"github.com/unidoc/unisupply/pkg/facts"
-	"github.com/unidoc/unisupply/pkg/netlog"
 	"github.com/unidoc/unisupply/pkg/offline"
 	"github.com/unidoc/unisupply/pkg/policy"
 	"github.com/unidoc/unisupply/pkg/progress"
