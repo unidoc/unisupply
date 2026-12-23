@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/unidoc/unisupply/pkg/netlog"
+	"github.com/unidoc/unisupply/internal/netlog"
 )
 
 // goVersionEnvPrefix is the environment entry govulncheck reads to override the

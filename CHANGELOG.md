@@ -7,6 +7,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 <!-- Add new entries here as they land on `development`. -->
 
+### Breaking changes for library users
+
+- **`pkg/netlog` is now `internal/netlog`.** It implements the CLI's `--network-log` flag and appears in no exported
+  signature, so library code cannot import it any more. The flag and its output do not change. `pkg/offline` stays public;
+  its documentation no longer names netlog functions.
+
 ### Improvements
 
 #### Documentation

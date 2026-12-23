@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/unidoc/unisupply/pkg/netlog"
+	"github.com/unidoc/unisupply/internal/netlog"
 )
 
 func TestGovulncheckEnv(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/unidoc/unisupply/pkg/netlog"
+	"github.com/unidoc/unisupply/internal/netlog"
 )
 
 // DefaultMaxBytes is the default response-body byte cap used by Client.Get

@@ -16,9 +16,9 @@
 // this process and are covered separately by Env, which constrains the
 // toolchain through its own environment.
 //
-// This mirrors pkg/netlog's shape on purpose: both intercept the same global,
-// and callers that use both must install offline first so netlog wraps it and
-// refused requests still appear in the network log.
+// The CLI's network log (--network-log) intercepts the same global: callers that
+// also wrap http.DefaultTransport must install offline first, so that their
+// wrapper sees the refused requests too.
 package offline
 
 import (
@@ -37,9 +37,10 @@ var ErrOffline = errors.New("offline mode: network access disabled")
 var installed atomic.Pointer[transport]
 
 // Enable installs the refusing transport as http.DefaultTransport. It must be
-// called during startup, before any request is issued, and before
-// netlog.Enable so that netlog wraps the refusal rather than the reverse —
-// otherwise refused requests never reach the log.
+// called during startup, before any request is issued, and before anything
+// else wraps http.DefaultTransport (the CLI's network log, say), so that the
+// wrapper sees the refusal rather than the reverse; otherwise refused requests
+// never reach it.
 func Enable() {
 	t := &transport{inner: http.DefaultTransport}
 	installed.Store(t)
@@ -53,9 +54,10 @@ func Enabled() bool { return installed.Load() != nil }
 // Production enables once at startup and never disables; this exists so tests
 // can exercise offline paths without leaking global state.
 //
-// When netlog is also enabled it wraps this transport, so tests must unwind in
-// reverse install order — netlog.Disable first, then Disable — or the restore
-// is skipped and later tests inherit a refusing transport.
+// When another wrapper (the network log, say) was installed after Enable, it
+// wraps this transport, so tests must unwind in reverse install order (remove
+// that wrapper first, then Disable) or the restore is skipped and later tests
+// inherit a refusing transport.
 func Disable() {
 	t := installed.Load()
 	if t == nil {
@@ -112,7 +114,7 @@ func Env(base []string) []string {
 	return append(append([]string(nil), base...), goEnv...)
 }
 
-// SubprocessNote returns the note to pass to netlog.Subprocess for a `go`
+// SubprocessNote returns the note the network log prints for a `go`
 // command. Offline replaces the caller's note because Env has already
 // constrained the toolchain: a log line still warning that the proxy "may be
 // contacted" would contradict the mode the user asked for, in the one output

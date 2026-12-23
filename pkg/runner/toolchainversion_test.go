@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/unidoc/unisupply/pkg/netlog"
+	"github.com/unidoc/unisupply/internal/netlog"
 	"github.com/unidoc/unisupply/pkg/offline"
 )
 
